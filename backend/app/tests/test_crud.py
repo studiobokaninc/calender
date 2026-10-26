@@ -294,6 +294,39 @@ def test_task_shot_id_synchronization(db: Session):
     assert updated_back.shotID == "shot_test"
     assert updated_back.seqID == "sq_test"
 
+    # 5. Manual entry update: frontend sends shot_id=None along with manual shotID and seqID
+    task_update_manual = schemas.TaskUpdate(
+        shot_id=None,
+        shotID="manual_shot01",
+        seqID="manual_seq01"
+    )
+    updated_manual = crud.update_task(db, task, task_update_manual)
+    assert updated_manual.shotID == "manual_shot01"
+    assert updated_manual.seqID == "manual_seq01"
+    assert updated_manual.shot_id is not None  # Auto-resolved/synced to a Shot
+
+    # 6. Manual entry create: create task with shot_id=None and manual shotID/seqID
+    task_create_manual = schemas.TaskCreate(
+        name="Task with manual shotID",
+        project_id=project.id,
+        shot_id=None,
+        shotID="manual_shot02",
+        seqID="manual_seq02"
+    )
+    created_manual = crud.create_task(db, task_create_manual)
+    assert created_manual.shotID == "manual_shot02"
+    assert created_manual.seqID == "manual_seq02"
+    assert created_manual.shot_id is not None
+
+    # 7. Check that get_tasks includes 'shot_id' in its returned dict
+    task_list = crud.get_tasks(db, project_id=project.id)
+    target_in_list = next((t for t in task_list if t['id'] == created_manual.id), None)
+    assert target_in_list is not None
+    assert 'shot_id' in target_in_list
+    assert target_in_list['shot_id'] == created_manual.shot_id
+    assert target_in_list['shotID'] == "manual_shot02"
+    assert target_in_list['seqID'] == "manual_seq02"
+
 
 def test_bulk_update_extended_fields(db: Session):
     # Setup project and tasks

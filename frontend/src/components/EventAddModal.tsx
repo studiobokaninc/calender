@@ -352,8 +352,9 @@ const EventAddModal: React.FC<EventAddModalProps> = ({ open, onClose, onSave, in
           taskStatus: isProject ? (eventToEdit.extendedProps?.projectStatus || 'planning') : (eventToEdit.extendedProps?.taskStatus || 'todo'),
           taskPriority: ((eventToEdit.extendedProps as any)?.taskPriority ?? 'low').toString().toLowerCase(),
           taskType: (eventToEdit.extendedProps as any)?.taskType ?? '',
-          taskSeqID: (eventToEdit.extendedProps as any)?.taskSeqID ?? '',
-          taskShotID: (eventToEdit.extendedProps as any)?.taskShotID ?? '',
+          taskSeqID: (eventToEdit.extendedProps as any)?.taskSeqID ?? (eventToEdit.extendedProps as any)?.seqID ?? '',
+          taskShotID: (eventToEdit.extendedProps as any)?.taskShotID ?? (eventToEdit.extendedProps as any)?.shotID ?? '',
+          taskShotRelId: (eventToEdit.extendedProps as any)?.taskShotRelId ?? (eventToEdit.extendedProps as any)?.shot_id ?? null,
           location: eventToEdit.extendedProps?.location || '',
           newProjectName: '',
           newProjectDescription: '',
@@ -500,6 +501,17 @@ const EventAddModal: React.FC<EventAddModalProps> = ({ open, onClose, onSave, in
       } else {
         setFormData(prev => ({ ...prev, [name]: valueToSet }));
       }
+    } else if (name === 'taskSeqID' || name === 'taskShotID') {
+      setFormData(prev => {
+        const newSeq = name === 'taskSeqID' ? String(valueToSet) : (prev.taskSeqID ?? '');
+        const newShot = name === 'taskShotID' ? String(valueToSet) : (prev.taskShotID ?? '');
+        const matchingShot = shots.find(s => s.seqID === newSeq && s.shotID === newShot);
+        return {
+          ...prev,
+          [name]: valueToSet,
+          taskShotRelId: matchingShot ? matchingShot.id : null,
+        };
+      });
     } else {
       setFormData(prev => ({ ...prev, [name]: valueToSet }));
     }
@@ -1371,8 +1383,7 @@ const EventAddModal: React.FC<EventAddModalProps> = ({ open, onClose, onSave, in
                     onChange={handleChange}
                     fullWidth
                     size="small"
-                    InputProps={{ readOnly: !!formData.taskShotRelId }}
-                    helperText={formData.taskShotRelId ? 'ショット選択で自動入力' : '手動入力（レガシープロジェクト用）'}
+                    helperText="手動入力または上記から選択"
                   />
                 </Grid>
                 <Grid item xs={6}>
@@ -1383,7 +1394,7 @@ const EventAddModal: React.FC<EventAddModalProps> = ({ open, onClose, onSave, in
                     onChange={handleChange}
                     fullWidth
                     size="small"
-                    InputProps={{ readOnly: !!formData.taskShotRelId }}
+                    helperText="手動入力または上記から選択"
                   />
                 </Grid>
                 <Grid item xs={12}>

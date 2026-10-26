@@ -11,9 +11,11 @@ import {
   ListItemText,
   Divider,
   Avatar,
+  Tooltip,
 } from '@mui/material';
 import { MailOutline as MailIcon } from '@mui/icons-material';
 import { fetchAdminDMThreads } from '../../services/api';
+import DmParticipantsAdmin from './DmParticipantsAdmin';
 
 interface DmViewProps {
   userMap: Record<number, string>;
@@ -24,7 +26,7 @@ interface DmViewProps {
  * BE のレスポンス形が確定していないため、参加者・最新メッセージ・未読数を
  * 複数のフィールド名候補から防御的に解決する。BE未実装時はエラーを graceful に表示。
  */
-const DmView: React.FC<DmViewProps> = ({ userMap }) => {
+const DmThreadList: React.FC<DmViewProps> = ({ userMap }) => {
   const [threads, setThreads] = useState<any[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -51,13 +53,35 @@ const DmView: React.FC<DmViewProps> = ({ userMap }) => {
   const nameOf = (id: any) => (id != null && userMap[id] ? userMap[id] : id != null ? `#${id}` : '—');
 
   const participantsOf = (t: any): string => {
-    const p = t.participants ?? t.participant_ids ?? t.members ?? [];
+    const p = t.participants ?? t.participant_user_ids ?? t.participant_ids ?? t.members ?? [];
     if (!Array.isArray(p) || p.length === 0) return '—';
     return (
       p
         .map((x: any) => (typeof x === 'object' && x != null ? x.name || nameOf(x.user_id ?? x.id) : nameOf(x)))
         .join(', ') || '—'
     );
+  };
+
+  const taskText = (k: any): string =>
+    `${k.project_name || '（案件なし）'} / ${k.task_name || `タスク#${k.task_id}`}${k.shot_code ? `（${k.shot_code}）` : ''}`;
+
+  // 一覧行の主表示: 属するタスク(案件名 / タスク名)。2件以上は共用。
+  // tasks が空でも former_tasks(旧共用スレッドの来歴)があれば一般DMとは出さず旧の旨を示す
+  const titleOf = (t: any): { text: string; hover?: string } => {
+    const tasks: any[] = Array.isArray(t.tasks) ? t.tasks : [];
+    const former: any[] = Array.isArray(t.former_tasks) ? t.former_tasks : [];
+    const formerHover = former.length > 0 ? `過去に属したタスク:\n${former.map(taskText).join('\n')}` : '';
+    if (tasks.length === 0) {
+      if (former.length === 1) return { text: `(旧)${taskText(former[0])}` };
+      if (former.length > 1) return { text: `旧共用スレッド(過去のタスク${former.length}件)`, hover: formerHover };
+      return { text: `一般DM（${participantsOf(t)}）` };
+    }
+    const main =
+      tasks.length === 1
+        ? { text: taskText(tasks[0]), hover: undefined as string | undefined }
+        : { text: `タスク${tasks.length}件で共用`, hover: tasks.map(taskText).join('\n') };
+    if (former.length === 0) return main;
+    return { text: main.text, hover: `${main.hover ?? main.text}\n\n${formerHover}` };
   };
 
   const lastMsgOf = (t: any): string => {
@@ -113,9 +137,11 @@ const DmView: React.FC<DmViewProps> = ({ userMap }) => {
                 </Avatar>
                 <ListItemText
                   primary={
-                    <Typography sx={{ fontWeight: 700, fontSize: '0.85rem' }} noWrap>
-                      {participantsOf(t)}
-                    </Typography>
+                    <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{titleOf(t).hover ?? titleOf(t).text}</span>} placement="top-start">
+                      <Typography sx={{ fontWeight: 700, fontSize: '0.85rem' }} noWrap>
+                        {titleOf(t).text}
+                      </Typography>
+                    </Tooltip>
                   }
                   secondary={
                     <>
@@ -126,6 +152,23 @@ const DmView: React.FC<DmViewProps> = ({ userMap }) => {
                       >
                         {lastMsgOf(t) || '（メッセージなし）'}
                       </Typography>
+                      {Array.isArray(t.tasks) && (t.tasks.length > 0 || (Array.isArray(t.former_tasks) && t.former_tasks.length > 0)) && (
+                        <Typography component="span" sx={{ fontSize: '0.78rem', color: 'text.secondary', display: 'block' }} noWrap>
+                          参加者: {participantsOf(t)}
+                        </Typography>
+                      )}
+                      {Array.isArray(t.tasks) && t.tasks.length > 0 && Array.isArray(t.former_tasks) && t.former_tasks.length > 0 && (
+                        <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{t.former_tasks.map(taskText).join('\n')}</span>} placement="top-start">
+                          <Typography component="span" sx={{ fontSize: '0.78rem', color: 'text.secondary', display: 'block' }} noWrap>
+                            (旧)過去のタスク{t.former_tasks.length}件: {t.former_tasks.map(taskText).join(' ・ ')}
+                          </Typography>
+                        </Tooltip>
+                      )}
+                      {(t.id ?? t.thread_id) != null && (
+                        <Typography component="span" sx={{ fontSize: '0.68rem', color: 'text.disabled', mr: 1 }}>
+                          thread_id {t.id ?? t.thread_id}
+                        </Typography>
+                      )}
                       {ts && (
                         <Typography component="span" sx={{ fontSize: '0.68rem', color: 'text.disabled' }}>
                           {new Date(ts).toLocaleString()}
@@ -142,5 +185,12 @@ const DmView: React.FC<DmViewProps> = ({ userMap }) => {
     </Paper>
   );
 };
+
+const DmView: React.FC<DmViewProps> = ({ userMap }) => (
+  <>
+    <DmParticipantsAdmin />
+    <DmThreadList userMap={userMap} />
+  </>
+);
 
 export default DmView;

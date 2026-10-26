@@ -704,6 +704,12 @@ const TasksPage: React.FC = () => {
                     next.shotID = '';
                 }
             }
+            if (name === 'seqID' || name === 'shotID') {
+                const newSeq = name === 'seqID' ? String(value) : prev.seqID;
+                const newShot = name === 'shotID' ? String(value) : prev.shotID;
+                const matchingShot = shots.find(s => s.seqID === newSeq && s.shotID === newShot);
+                next.shot_id = matchingShot ? matchingShot.id : null;
+            }
             return next;
         });
     };
@@ -2206,9 +2212,7 @@ const TasksPage: React.FC = () => {
                                 onChange={handleInputChange}
                                 fullWidth
                                 size="small"
-                                InputProps={{ readOnly: !!currentTask.shot_id }}
-                                helperText={currentTask.shot_id ? '自動入力' : '手動入力（レガシー用）'}
-                                sx={{ bgcolor: currentTask.shot_id ? 'action.hover' : 'inherit' }}
+                                helperText="手動入力または上記から選択"
                             />
                             <TextField
                                 name="shotID"
@@ -2217,9 +2221,7 @@ const TasksPage: React.FC = () => {
                                 onChange={handleInputChange}
                                 fullWidth
                                 size="small"
-                                InputProps={{ readOnly: !!currentTask.shot_id }}
-                                helperText={currentTask.shot_id ? '自動入力' : ''}
-                                sx={{ bgcolor: currentTask.shot_id ? 'action.hover' : 'inherit' }}
+                                helperText="手動入力または上記から選択"
                             />
                         </Box>
 

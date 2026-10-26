@@ -366,8 +366,18 @@ export const TaskEditDialog: React.FC<TaskEditDialogProps> = ({ open, taskId, on
         return next;
       });
     } else if (name === 'cost') {
-
       setForm((prev) => ({ ...prev, [name]: Number(value) || 0 }));
+    } else if (name === 'seqID' || name === 'shotID') {
+      setForm((prev) => {
+        const newSeq = name === 'seqID' ? String(value) : prev.seqID;
+        const newShot = name === 'shotID' ? String(value) : prev.shotID;
+        const matchingShot = shots.find(s => s.seqID === newSeq && s.shotID === newShot);
+        return {
+          ...prev,
+          [name]: value,
+          shot_id: matchingShot ? matchingShot.id : null,
+        };
+      });
     } else if (name) {
       setForm((prev) => ({ ...prev, [name]: value }));
     }
@@ -522,9 +532,7 @@ export const TaskEditDialog: React.FC<TaskEditDialogProps> = ({ open, taskId, on
                 onChange={handleChange}
                 fullWidth
                 size="small"
-                InputProps={{ readOnly: !!form.shot_id }}
-                helperText={form.shot_id ? '自動入力' : '手動入力（レガシー用）'}
-                sx={{ bgcolor: form.shot_id ? 'action.hover' : 'inherit' }}
+                helperText="手動入力または上記から選択"
               />
               <TextField
                 name="shotID"
@@ -533,9 +541,7 @@ export const TaskEditDialog: React.FC<TaskEditDialogProps> = ({ open, taskId, on
                 onChange={handleChange}
                 fullWidth
                 size="small"
-                InputProps={{ readOnly: !!form.shot_id }}
-                helperText={form.shot_id ? '自動入力' : ''}
-                sx={{ bgcolor: form.shot_id ? 'action.hover' : 'inherit' }}
+                helperText="手動入力または上記から選択"
               />
             </Box>
 

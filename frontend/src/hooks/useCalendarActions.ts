@@ -124,6 +124,7 @@ export const useCalendarActions = ({
                         type: md.taskType?.trim() || undefined,
                         seqID: seqIDValue,
                         shotID: shotIDValue,
+                        shot_id: md.shot_id !== undefined ? md.shot_id : undefined,
                         phases: md.phases !== null ? md.phases : undefined,
                     };
                     response = await api.put(`/tasks/${numericIdForApi}`, taskData);
@@ -143,7 +144,7 @@ export const useCalendarActions = ({
                     response = await api.put(`/calendar/events/${numericIdForApi}`, apiData);
                 }
             } else {
-                // 新規作成処理 (POST)
+                // 新規作成 (POST)
                 if (normalizedType === 'Task') {
                     const md = modalData as any;
                     let assignedToValue: number | undefined = undefined;
@@ -184,6 +185,7 @@ export const useCalendarActions = ({
                         type: md.taskType?.trim() || undefined,
                         seqID: seqIDValue,
                         shotID: shotIDValue,
+                        shot_id: md.shot_id !== undefined ? md.shot_id : undefined,
                         phases: md.phases !== null ? md.phases : undefined,
                     };
                     response = await api.post('/tasks', taskData);

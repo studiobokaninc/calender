@@ -587,13 +587,15 @@ export const TaskQuickDetail: React.FC<TaskQuickDetailProps> = ({ task, projects
                                             label="シーケンスID"
                                             value={editSeqID}
                                             onChange={(e) => {
-                                                setEditSeqID(e.target.value);
+                                                const val = e.target.value;
+                                                setEditSeqID(val);
+                                                const matchingShot = shots.find(s => s.seqID === val && s.shotID === editShotID);
+                                                setEditShotRelId(matchingShot ? matchingShot.id : null);
                                                 onEdit?.();
                                             }}
                                             size="small"
                                             fullWidth
-                                            InputProps={{ readOnly: !!editShotRelId }}
-                                            helperText={editShotRelId ? '自動入力' : '手動入力用'}
+                                            helperText="手動入力または上記から選択"
                                             FormHelperTextProps={{ style: { fontSize: '0.65rem', margin: '3px 0 0' } }}
                                         />
                                     </Grid>
@@ -602,12 +604,16 @@ export const TaskQuickDetail: React.FC<TaskQuickDetailProps> = ({ task, projects
                                             label="ショットID"
                                             value={editShotID}
                                             onChange={(e) => {
-                                                setEditShotID(e.target.value);
+                                                const val = e.target.value;
+                                                setEditShotID(val);
+                                                const matchingShot = shots.find(s => s.seqID === editSeqID && s.shotID === val);
+                                                setEditShotRelId(matchingShot ? matchingShot.id : null);
                                                 onEdit?.();
                                             }}
                                             size="small"
                                             fullWidth
-                                            InputProps={{ readOnly: !!editShotRelId }}
+                                            helperText="手動入力または上記から選択"
+                                            FormHelperTextProps={{ style: { fontSize: '0.65rem', margin: '3px 0 0' } }}
                                         />
                                     </Grid>
                                 </Grid>

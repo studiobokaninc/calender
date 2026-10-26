@@ -556,4 +556,64 @@ export const askQuestion = async (question: string): Promise<{ answer: string; s
   const res = await api.post('/ask', { question, mode: 'history' });
   return res.data;
 };
-
+
+// --- Score Admin: DM スレッド参加者の閲覧・追加 (cmd_736) ---
+export interface AdminDmParticipant {
+  user_id: number;
+  name: string | null;
+  email: string | null;
+}
+
+export interface AdminDmParticipants {
+  thread_id: number;
+  kind: 'participants' | 'pair';
+  participants: AdminDmParticipant[];
+}
+
+export interface AdminDmAddResult {
+  thread_id: number;
+  user_id: number;
+  added: boolean;
+  participants: AdminDmParticipant[];
+}
+
+export const fetchAdminDmParticipants = async (threadId: number): Promise<AdminDmParticipants> =>
+  (await api.get(`/api/admin/score/dm/threads/${threadId}/participants`)).data;
+
+export const addAdminDmParticipant = async (threadId: number, userId: number): Promise<AdminDmAddResult> =>
+  (await api.post(`/api/admin/score/dm/threads/${threadId}/participants`, { user_id: userId })).data;
+
+// --- Score Admin: DM スレッドを案件名/タスク名で引く (cmd_738) ---
+export interface AdminDmThreadTask {
+  task_id: number;
+  task_name: string | null;
+  project_id: number | null;
+  project_name: string | null;
+  shot_code: string | null;
+}
+
+export interface AdminDmLookupItem extends AdminDmThreadTask {
+  thread_id: number | null;
+  shared_task_count: number;
+}
+
+export interface AdminDmLookupProject {
+  project_id: number;
+  project_name: string | null;
+}
+
+export const lookupAdminDmThreads = async (params: {
+  q?: string;
+  project_id?: number | null;
+  limit?: number;
+}): Promise<{ items: AdminDmLookupItem[] }> => {
+  const { project_id, ...rest } = params;
+  return (
+    await api.get('/api/admin/score/dm/thread-lookup', {
+      params: { ...rest, ...(project_id != null ? { project_id } : {}) },
+    })
+  ).data;
+};
+
+export const fetchAdminDmLookupProjects = async (): Promise<{ items: AdminDmLookupProject[] }> =>
+  (await api.get('/api/admin/score/dm/thread-lookup/projects')).data;

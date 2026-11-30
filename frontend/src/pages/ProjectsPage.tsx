@@ -8,6 +8,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { usePageState } from '../contexts/PageStateContext';
 import { format, parseISO, isValid } from 'date-fns';
 import ProjectDeleteDialog from '../components/ProjectDeleteDialog';
+import ProjectPurgeDialog from '../components/ProjectPurgeDialog';
 import { getStatusBreakdown, getStatusProgressWeight } from '../utils/taskStatus';
 import { getProjectStatusLabel } from '../utils/projectStatus';
 
@@ -127,6 +128,7 @@ const ProjectsPage: React.FC = () => {
     const isAdmin = user?.role === 'admin';
     const { refreshGlobalData } = usePageState();
     const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+    const [purgeDialogOpen, setPurgeDialogOpen] = useState(false);
     const [selectedProject, setSelectedProject] = useState<ProjectWithProgress | null>(null);
     const [users, setUsers] = useState<User[]>([]);
     const [directorId, setDirectorId] = useState<number | ''>('');
@@ -553,6 +555,17 @@ const ProjectsPage: React.FC = () => {
                     </Typography>
                 </Box>
                 {isAdmin && (
+                    <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap', rowGap: 1 }}>
+                    <Button
+                        variant="outlined"
+                        color="error"
+                        size={isMobile ? "small" : "medium"}
+                        startIcon={<DeleteIcon />}
+                        onClick={() => setPurgeDialogOpen(true)}
+                        sx={{ textTransform: 'none', borderRadius: 2, fontWeight: 600 }}
+                    >
+                        終了プロジェクトを廃棄
+                    </Button>
                     <Button
                         variant="contained"
                         size={isMobile ? "small" : "medium"}
@@ -571,6 +584,7 @@ const ProjectsPage: React.FC = () => {
                     >
                         新規プロジェクト作成
                     </Button>
+                    </Stack>
                 )}
             </Box>
 
@@ -1407,6 +1421,23 @@ const ProjectsPage: React.FC = () => {
                     projectName={selectedProject.name}
                     onClose={() => setDeleteDialogOpen(false)}
                     onDelete={handleDeleteConfirm}
+                />
+            )}
+
+            {isAdmin && (
+                <ProjectPurgeDialog
+                    open={purgeDialogOpen}
+                    onClose={() => setPurgeDialogOpen(false)}
+                    onPurged={async (purgedIds) => {
+                        await fetchData();
+                        if (refreshGlobalData) {
+                            await refreshGlobalData({ force: true });
+                        }
+                        // 単体削除と同じく、他の画面にもプロジェクト削除を通知する
+                        purgedIds.forEach(projectId => {
+                            window.dispatchEvent(new CustomEvent('projectDeleted', { detail: { projectId } }));
+                        });
+                    }}
                 />
             )}
         </Box>

@@ -381,8 +381,14 @@ def _dm_thread_participants_payload(db: Session, thread_id: int) -> dict:
         raise HTTPException(status_code=404, detail="Thread not found")
     if not user_ids:
         raise HTTPException(status_code=404, detail="Thread not found")
+    # 外すとタスク通知が届かなくなる人の目印: そのスレッドを指すタスクのうち、その user が担当のもの
+    assignee_of: dict = {uid: [] for uid in user_ids}
+    for t in _tasks_by_thread(db, [thread_id]).get(thread_id, []):
+        if t.assigned_to in assignee_of:
+            assignee_of[t.assigned_to].append({"task_id": t.id, "task_name": t.name})
     participants = [
-        {"user_id": uid, "name": users[uid].username, "email": users[uid].email}
+        {"user_id": uid, "name": users[uid].username, "email": users[uid].email,
+         "assignee_of": assignee_of.get(uid, [])}
         for uid in user_ids if uid in users
     ]
     return {"thread_id": thread_id, "kind": kind, "participants": participants}
@@ -435,4 +441,43 @@ def admin_add_dm_thread_participant(
         )
     payload = _dm_thread_participants_payload(db, thread_id)
     return {"thread_id": thread_id, "user_id": body.user_id, "added": added,
+            "participants": payload["participants"]}
+
+
+@router.delete("/dm/threads/{thread_id}/participants/{user_id}")
+def admin_remove_dm_thread_participant(
+    thread_id: int,
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(security.get_current_active_admin),
+):
+    if thread_id < DM_PARTICIPANT_THREAD_MIN:
+        raise HTTPException(
+            status_code=400,
+            detail="1対1符号化スレッド(min*10000+max)からは参加者を外せません(符号の意味が壊れるため)",
+        )
+    rows = db.query(models.DmThreadParticipant).filter(
+        models.DmThreadParticipant.thread_id == thread_id).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    target = next((r for r in rows if r.user_id == user_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Participant not found")
+    if len(rows) <= 1:
+        raise HTTPException(
+            status_code=400,
+            detail="最後の1人は外せません(0人になるとスレッドが存在しない扱いになり、追加もできなくなるため)",
+        )
+    db.delete(target)
+    db.commit()
+    audit_service.record_event(
+        db,
+        action="dm_thread_remove_participant",
+        actor_uid=current_user.id,
+        target_type="dm_thread",
+        target_id=thread_id,
+        detail={"user_id": user_id},
+    )
+    payload = _dm_thread_participants_payload(db, thread_id)
+    return {"thread_id": thread_id, "user_id": user_id, "removed": True,
             "participants": payload["participants"]}

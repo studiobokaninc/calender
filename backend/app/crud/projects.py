@@ -73,53 +73,11 @@ def update_project(db: Session, db_project: models.Project, project_in: schemas.
     return db_project
 
 def delete_project_with_cascade(db: Session, project_id: int) -> bool:
-    """
-    プロジェクトを関連データ（タスク・ショット・イベント・履歴等）を含めて安全に削除する。
-    Routerに分散していた複雑なロジックをここに集約。
-    """
-    try:
-        # 1. 存在確認
-        project = db.query(models.Project).filter(models.Project.id == project_id).first()
-        if not project:
-            return False
-            
-        # 2. 関連するタスクID・イベントIDを取得（同期削除のため）
-        task_ids = [r.id for r in db.query(models.Task.id).filter(models.Task.project_id == project_id).all()]
-        event_ids = [r.id for r in db.query(models.Event.id).filter(models.Event.project_id == project_id).all()]
-
-        from sqlalchemy import delete
-        
-        # チャンク分けして削除を実行するヘルパー（SQLiteの制限回避とIN句の確実な展開）
-        def chunked_delete(model, ids, column):
-            if not ids: return
-            for i in range(0, len(ids), 100):
-                chunk = ids[i:i + 100]
-                db.execute(delete(model).where(column.in_(chunk)))
-
-        # 3. カスケード削除
-        if task_ids:
-            chunked_delete(models.TaskStatusHistory, task_ids, models.TaskStatusHistory.task_id)
-            chunked_delete(models.TaskGoogleSync, task_ids, models.TaskGoogleSync.task_id)
-        
-        if event_ids:
-            chunked_delete(models.EventGoogleSync, event_ids, models.EventGoogleSync.event_id)
-
-        # プロジェクト同期を削除
-        db.execute(delete(models.ProjectGoogleSync).where(models.ProjectGoogleSync.project_id == project_id))
-        
-        # 4. メインテーブルの削除
-        db.execute(delete(models.Task).where(models.Task.project_id == project_id))
-        db.execute(delete(models.Event).where(models.Event.project_id == project_id))
-        # ショット（ショットリストデータ）を削除
-        db.execute(delete(models.Shot).where(models.Shot.project_id == project_id))
-        db.execute(delete(models.Project).where(models.Project.id == project_id))
-        
-        db.commit()
-        return True
-    except Exception:
-        db.rollback()
-        logger.exception("Error deleting project %d", project_id)
-        raise
+    """プロジェクトを関連データ（タスク・予定・議事録・ショット・ノート・決定事項・履歴等）ごと削除する。
+    実体は crud.project_purge.purge_project。ファイル・RAG の後始末は呼び出し側の責務。
+    見つからなければ False。"""
+    from .project_purge import purge_project
+    return purge_project(db, project_id) is not None
 
 def complete_tasks_for_project(db: Session, project_id: int, changed_by: Optional[int] = None) -> int:
     """プロジェクトに属する未完了タスクをすべて完了にする。完了にしたタスク数を返す。

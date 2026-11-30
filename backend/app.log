@@ -23412,3 +23412,189 @@ N_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not
 2026-10-26 20:14:34,083 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=4
 2026-10-26 20:14:34,083 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=event.created
 2026-10-26 20:14:34,089 - app.utils.webhook_sender - WARNING - webhook error: event_type=event.created error=RuntimeError: network down
+2026-10-27 17:56:38,584 - app.utils.webhook_sender - WARNING - webhook error: event_type=dm_thread.new_message error=ReadError
+2026-10-27 17:56:39,803 - app.utils.webhook_sender - WARNING - webhook error: event_type=dm_thread.new_message error=ReadError
+2026-10-27 17:56:40,825 - app.utils.webhook_sender - WARNING - webhook error: event_type=dm_thread.new_message error=ReadError
+2026-10-27 17:56:48,978 - app.utils.webhook_sender - WARNING - webhook error: event_type=event.created error=ReadError
+2026-10-27 17:57:08,216 - app.services.minutes_agent - WARNING - minutes-agent: meeting 2 は完了済みのため重複コールバックを無視します
+2026-10-27 17:57:08,279 - app.services.minutes_agent - WARNING - minutes-agent: meeting 4 の文字起こしが空のため failed として扱います
+2026-10-27 17:57:08,280 - app.services.minutes_agent - ERROR - minutes-agent: meeting 4 を failed にします (文字起こしが空)
+2026-10-27 17:57:08,309 - app.services.minutes_agent - ERROR - minutes-agent: meeting 5 を failed にします (whisper crashed)
+2026-10-27 17:57:08,728 - app.services.minutes_agent - ERROR - minutes-agent: dispatch に失敗しました (meeting=8 url=http://192.0.2.1:8090/process_meeting 理由=[RuntimeError] connection refused)。ローカル解析へフォールバックします。
+2026-10-27 17:57:09,245 - app.main - WARNING - Cleaned up orphaned meeting 13 (status reset from 'processing' to 'failed' on startup)
+2026-10-27 17:57:09,483 - app.services.minutes_agent - ERROR - minutes-agent: meeting 16 を failed にします (音声から有効な発話が検出されませんでした。)
+2026-10-27 17:57:23,989 - app.schemas - WARNING - Deprecated or alias task status received: 'in-progress' -> automatically mapped to 'wip'.
+2026-10-27 17:57:24,378 - app.schemas - WARNING - Deprecated or alias task status received: 'dir-ap' -> automatically mapped to 'ap'.
+2026-10-27 17:57:24,733 - app.schemas - WARNING - Deprecated or alias task status received: 'tanaka-taro@example.com Bearer sk-secret-123' -> automatically mapped to 'tanaka-taro@example.combearersk-secret-123'.
+2026-10-27 17:57:24,854 - app.schemas - WARNING - Deprecated or alias task status received: 'review' -> automatically mapped to 'qc'.
+2026-10-27 17:57:24,858 - app.schemas - WARNING - Deprecated or alias task status received: 'review' -> automatically mapped to 'qc'.
+2026-10-27 17:57:24,917 - app.schemas - WARNING - Deprecated or alias task status received: 'retake' -> automatically mapped to 'qc_fb'.
+2026-10-27 17:57:24,973 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 17:57:25,086 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 17:57:25,092 - app.services.audit_service - WARNING - audit record failed (non-fatal): (sqlite3.IntegrityError) NOT NULL constraint failed: audit_logs.action
+[SQL: INSERT INTO audit_logs (ts, actor_uid, action, target_type, target_id, detail, level) VALUES (?, ?, ?, ?, ?, ?, ?)]
+[parameters: ('2026-10-27 17:57:25.092027', 1, None, 'task', 1, '{"sent": "todo", "stored": "mk", "maps": ["api_deprecation"], "source": "crud.update_task:manual"}', 'info')]
+(Background on this error at: https://sqlalche.me/e/20/gkpj)
+2026-10-27 17:57:25,108 - app.schemas - WARNING - Deprecated or alias task status received: 'in_progress' -> automatically mapped to 'wip'.
+2026-10-27 17:57:25,384 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 17:57:25,388 - app.services.audit_service - WARNING - status conversion audit failed (non-fatal): audit exploded
+2026-10-27 17:57:25,505 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 17:57:25,639 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→client_ap error=role_not_permitted
+2026-10-27 17:57:26,325 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 役職不足のassigned_to変更を許可 task_id=1 actor_id=1 error=role_not_permitted
+2026-10-27 17:57:26,888 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→client_ap error=role_not_permitted
+2026-10-27 17:57:27,334 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 17:57:27,413 - app.schemas - WARNING - Deprecated or alias task status received: 'qc-fb' -> automatically mapped to 'qc_fb'.
+2026-10-27 17:57:27,568 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 17:57:27,623 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→client_ap error=role_not_permitted
+2026-10-27 17:57:27,674 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 17:57:27,677 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→client_ap error=role_not_permitted
+2026-10-27 17:57:29,050 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→qc_fb error=role_not_permitted
+2026-10-27 17:57:29,107 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→wt error=role_not_permitted
+2026-10-27 17:57:29,158 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→mk error=role_not_permitted
+2026-10-27 17:57:29,213 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→qc_fb error=role_not_permitted
+2026-10-27 17:57:29,266 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 deliver→qc_fb error=role_not_permitted
+2026-10-27 17:57:29,319 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 17:57:29,380 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 17:57:29,437 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 17:57:29,442 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→qc_fb error=role_not_permitted
+2026-10-27 17:57:31,442 - app.utils.webhook_sender - WARNING - webhook 4xx: event_type=event.created status=400
+2026-10-27 17:57:31,448 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=1
+2026-10-27 17:57:31,449 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=2
+2026-10-27 17:57:31,449 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=3
+2026-10-27 17:57:31,450 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=4
+2026-10-27 17:57:31,450 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=event.created
+2026-10-27 17:57:31,455 - app.utils.webhook_sender - WARNING - webhook error: event_type=event.created error=RuntimeError: network down
+2026-10-27 18:01:11,204 - app.utils.webhook_sender - WARNING - webhook error: event_type=dm_thread.new_message error=ReadError
+2026-10-27 18:01:14,256 - app.utils.webhook_sender - WARNING - webhook error: event_type=dm_thread.new_message error=ReadError
+2026-10-27 18:01:14,908 - app.utils.webhook_sender - WARNING - webhook error: event_type=dm_thread.new_message error=ReadError
+2026-10-27 18:01:20,589 - app.utils.webhook_sender - WARNING - webhook error: event_type=event.created error=ReadError
+2026-10-27 18:01:40,863 - app.services.minutes_agent - WARNING - minutes-agent: meeting 2 は完了済みのため重複コールバックを無視します
+2026-10-27 18:01:40,916 - app.services.minutes_agent - WARNING - minutes-agent: meeting 4 の文字起こしが空のため failed として扱います
+2026-10-27 18:01:40,917 - app.services.minutes_agent - ERROR - minutes-agent: meeting 4 を failed にします (文字起こしが空)
+2026-10-27 18:01:40,946 - app.services.minutes_agent - ERROR - minutes-agent: meeting 5 を failed にします (whisper crashed)
+2026-10-27 18:01:41,364 - app.services.minutes_agent - ERROR - minutes-agent: dispatch に失敗しました (meeting=8 url=http://192.0.2.1:8090/process_meeting 理由=[RuntimeError] connection refused)。ローカル解析へフォールバックします。
+2026-10-27 18:01:41,892 - app.main - WARNING - Cleaned up orphaned meeting 13 (status reset from 'processing' to 'failed' on startup)
+2026-10-27 18:01:42,181 - app.services.minutes_agent - ERROR - minutes-agent: meeting 16 を failed にします (音声から有効な発話が検出されませんでした。)
+2026-10-27 18:01:55,765 - app.schemas - WARNING - Deprecated or alias task status received: 'in-progress' -> automatically mapped to 'wip'.
+2026-10-27 18:01:55,914 - app.schemas - WARNING - Deprecated or alias task status received: 'dir-ap' -> automatically mapped to 'ap'.
+2026-10-27 18:01:56,294 - app.schemas - WARNING - Deprecated or alias task status received: 'tanaka-taro@example.com Bearer sk-secret-123' -> automatically mapped to 'tanaka-taro@example.combearersk-secret-123'.
+2026-10-27 18:01:56,415 - app.schemas - WARNING - Deprecated or alias task status received: 'review' -> automatically mapped to 'qc'.
+2026-10-27 18:01:56,418 - app.schemas - WARNING - Deprecated or alias task status received: 'review' -> automatically mapped to 'qc'.
+2026-10-27 18:01:56,486 - app.schemas - WARNING - Deprecated or alias task status received: 'retake' -> automatically mapped to 'qc_fb'.
+2026-10-27 18:01:56,553 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 18:01:56,681 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 18:01:56,686 - app.services.audit_service - WARNING - audit record failed (non-fatal): (sqlite3.IntegrityError) NOT NULL constraint failed: audit_logs.action
+[SQL: INSERT INTO audit_logs (ts, actor_uid, action, target_type, target_id, detail, level) VALUES (?, ?, ?, ?, ?, ?, ?)]
+[parameters: ('2026-10-27 18:01:56.685824', 1, None, 'task', 1, '{"sent": "todo", "stored": "mk", "maps": ["api_deprecation"], "source": "crud.update_task:manual"}', 'info')]
+(Background on this error at: https://sqlalche.me/e/20/gkpj)
+2026-10-27 18:01:56,700 - app.schemas - WARNING - Deprecated or alias task status received: 'in_progress' -> automatically mapped to 'wip'.
+2026-10-27 18:01:56,828 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 18:01:56,832 - app.services.audit_service - WARNING - status conversion audit failed (non-fatal): audit exploded
+2026-10-27 18:01:56,953 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-10-27 18:01:57,082 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→client_ap error=role_not_permitted
+2026-10-27 18:01:57,740 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 役職不足のassigned_to変更を許可 task_id=1 actor_id=1 error=role_not_permitted
+2026-10-27 18:01:58,292 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→client_ap error=role_not_permitted
+2026-10-27 18:01:58,771 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 18:01:58,805 - app.schemas - WARNING - Deprecated or alias task status received: 'qc-fb' -> automatically mapped to 'qc_fb'.
+2026-10-27 18:01:58,893 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 18:01:58,947 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→client_ap error=role_not_permitted
+2026-10-27 18:01:59,000 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 18:01:59,003 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→client_ap error=role_not_permitted
+2026-10-27 18:01:59,059 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→qc_fb error=role_not_permitted
+2026-10-27 18:01:59,107 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→wt error=role_not_permitted
+2026-10-27 18:01:59,161 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→mk error=role_not_permitted
+2026-10-27 18:01:59,216 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→qc_fb error=role_not_permitted
+2026-10-27 18:01:59,266 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 deliver→qc_fb error=role_not_permitted
+2026-10-27 18:01:59,320 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 18:01:59,378 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 18:01:59,445 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-10-27 18:01:59,451 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→qc_fb error=role_not_permitted
+2026-10-27 18:02:01,524 - app.utils.webhook_sender - WARNING - webhook 4xx: event_type=event.created status=400
+2026-10-27 18:02:01,531 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=1
+2026-10-27 18:02:01,531 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=2
+2026-10-27 18:02:01,532 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=3
+2026-10-27 18:02:01,532 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=4
+2026-10-27 18:02:01,532 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=event.created
+2026-10-27 18:02:01,537 - app.utils.webhook_sender - WARNING - webhook error: event_type=event.created error=RuntimeError: network down
+2026-11-19 21:03:33,951 - app.services.minutes_agent - WARNING - minutes-agent: meeting 2 は完了済みのため重複コールバックを無視します
+2026-11-19 21:03:34,039 - app.services.minutes_agent - WARNING - minutes-agent: meeting 4 の文字起こしが空のため failed として扱います
+2026-11-19 21:03:34,041 - app.services.minutes_agent - ERROR - minutes-agent: meeting 4 を failed にします (文字起こしが空)
+2026-11-19 21:03:34,085 - app.services.minutes_agent - ERROR - minutes-agent: meeting 5 を failed にします (whisper crashed)
+2026-11-19 21:03:35,315 - app.services.minutes_agent - ERROR - minutes-agent: dispatch に失敗しました (meeting=8 url=http://192.0.2.1:8090/process_meeting 理由=[RuntimeError] connection refused)。ローカル解析へフォールバックします。
+2026-11-19 21:03:35,959 - app.main - WARNING - Cleaned up orphaned meeting 13 (status reset from 'processing' to 'failed' on startup)
+2026-11-19 21:03:36,279 - app.services.minutes_agent - ERROR - minutes-agent: meeting 16 を failed にします (音声から有効な発話が検出されませんでした。)
+2026-11-19 21:03:53,471 - app.services.minutes_agent - WARNING - minutes-agent: meeting 2 は完了済みのため重複コールバックを無視します
+2026-11-19 21:03:53,529 - app.services.minutes_agent - WARNING - minutes-agent: meeting 4 の文字起こしが空のため failed として扱います
+2026-11-19 21:03:53,530 - app.services.minutes_agent - ERROR - minutes-agent: meeting 4 を failed にします (文字起こしが空)
+2026-11-19 21:03:53,561 - app.services.minutes_agent - ERROR - minutes-agent: meeting 5 を failed にします (whisper crashed)
+2026-11-19 21:03:54,078 - app.services.minutes_agent - ERROR - minutes-agent: dispatch に失敗しました (meeting=8 url=http://192.0.2.1:8090/process_meeting 理由=[RuntimeError] connection refused)。ローカル解析へフォールバックします。
+2026-11-19 21:03:54,688 - app.main - WARNING - Cleaned up orphaned meeting 13 (status reset from 'processing' to 'failed' on startup)
+2026-11-19 21:03:54,995 - app.services.minutes_agent - ERROR - minutes-agent: meeting 16 を failed にします (音声から有効な発話が検出されませんでした。)
+2026-11-19 21:21:17,291 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=1
+2026-11-19 21:21:19,543 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=1
+2026-11-19 21:21:20,079 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=1
+2026-11-19 21:21:23,293 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=2
+2026-11-19 21:21:25,546 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=2
+2026-11-19 21:21:26,096 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=2
+2026-11-19 21:21:27,528 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=event.created attempt=1
+2026-11-19 21:21:30,296 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=3
+2026-11-19 21:21:32,548 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=3
+2026-11-19 21:21:33,100 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=3
+2026-11-19 21:21:33,532 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=event.created attempt=2
+2026-11-19 21:21:39,298 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=4
+2026-11-19 21:21:39,298 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=dm_thread.new_message
+2026-11-19 21:21:40,535 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=event.created attempt=3
+2026-11-19 21:21:41,542 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=4
+2026-11-19 21:21:41,542 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=dm_thread.new_message
+2026-11-19 21:21:42,087 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=dm_thread.new_message attempt=4
+2026-11-19 21:21:42,088 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=dm_thread.new_message
+2026-11-19 21:21:49,538 - app.utils.webhook_sender - WARNING - webhook timeout: event_type=event.created attempt=4
+2026-11-19 21:21:49,538 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=event.created
+2026-11-19 21:22:07,656 - app.services.minutes_agent - WARNING - minutes-agent: meeting 2 は完了済みのため重複コールバックを無視します
+2026-11-19 21:22:07,719 - app.services.minutes_agent - WARNING - minutes-agent: meeting 4 の文字起こしが空のため failed として扱います
+2026-11-19 21:22:07,720 - app.services.minutes_agent - ERROR - minutes-agent: meeting 4 を failed にします (文字起こしが空)
+2026-11-19 21:22:07,751 - app.services.minutes_agent - ERROR - minutes-agent: meeting 5 を failed にします (whisper crashed)
+2026-11-19 21:22:08,272 - app.services.minutes_agent - ERROR - minutes-agent: dispatch に失敗しました (meeting=8 url=http://192.0.2.1:8090/process_meeting 理由=[RuntimeError] connection refused)。ローカル解析へフォールバックします。
+2026-11-19 21:22:08,908 - app.main - WARNING - Cleaned up orphaned meeting 13 (status reset from 'processing' to 'failed' on startup)
+2026-11-19 21:22:09,232 - app.services.minutes_agent - ERROR - minutes-agent: meeting 16 を failed にします (音声から有効な発話が検出されませんでした。)
+2026-11-19 21:22:27,749 - app.schemas - WARNING - Deprecated or alias task status received: 'in-progress' -> automatically mapped to 'wip'.
+2026-11-19 21:22:27,912 - app.schemas - WARNING - Deprecated or alias task status received: 'dir-ap' -> automatically mapped to 'ap'.
+2026-11-19 21:22:28,426 - app.schemas - WARNING - Deprecated or alias task status received: 'tanaka-taro@example.com Bearer sk-secret-123' -> automatically mapped to 'tanaka-taro@example.combearersk-secret-123'.
+2026-11-19 21:22:28,586 - app.schemas - WARNING - Deprecated or alias task status received: 'review' -> automatically mapped to 'qc'.
+2026-11-19 21:22:28,590 - app.schemas - WARNING - Deprecated or alias task status received: 'review' -> automatically mapped to 'qc'.
+2026-11-19 21:22:28,671 - app.schemas - WARNING - Deprecated or alias task status received: 'retake' -> automatically mapped to 'qc_fb'.
+2026-11-19 21:22:28,743 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-11-19 21:22:28,886 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-11-19 21:22:28,891 - app.services.audit_service - WARNING - audit record failed (non-fatal): (sqlite3.IntegrityError) NOT NULL constraint failed: audit_logs.action
+[SQL: INSERT INTO audit_logs (ts, actor_uid, action, target_type, target_id, detail, level) VALUES (?, ?, ?, ?, ?, ?, ?)]
+[parameters: ('2026-11-19 21:22:28.891402', 1, None, 'task', 1, '{"sent": "todo", "stored": "mk", "maps": ["api_deprecation"], "source": "crud.update_task:manual"}', 'info')]
+(Background on this error at: https://sqlalche.me/e/20/gkpj)
+2026-11-19 21:22:28,901 - app.schemas - WARNING - Deprecated or alias task status received: 'in_progress' -> automatically mapped to 'wip'.
+2026-11-19 21:22:29,069 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-11-19 21:22:29,072 - app.services.audit_service - WARNING - status conversion audit failed (non-fatal): audit exploded
+2026-11-19 21:22:29,219 - app.schemas - WARNING - Deprecated or alias task status received: 'todo' -> automatically mapped to 'mk'.
+2026-11-19 21:22:29,380 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→client_ap error=role_not_permitted
+2026-11-19 21:22:30,222 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 役職不足のassigned_to変更を許可 task_id=1 actor_id=1 error=role_not_permitted
+2026-11-19 21:22:30,960 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→client_ap error=role_not_permitted
+2026-11-19 21:22:31,565 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-11-19 21:22:31,599 - app.schemas - WARNING - Deprecated or alias task status received: 'qc-fb' -> automatically mapped to 'qc_fb'.
+2026-11-19 21:22:31,720 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-11-19 21:22:31,797 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→client_ap error=role_not_permitted
+2026-11-19 21:22:31,862 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-11-19 21:22:31,864 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→client_ap error=role_not_permitted
+2026-11-19 21:22:31,943 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→qc_fb error=role_not_permitted
+2026-11-19 21:22:32,010 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→wt error=role_not_permitted
+2026-11-19 21:22:32,075 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→mk error=role_not_permitted
+2026-11-19 21:22:32,141 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 wip→qc_fb error=role_not_permitted
+2026-11-19 21:22:32,215 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 deliver→qc_fb error=role_not_permitted
+2026-11-19 21:22:32,285 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-11-19 21:22:32,353 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-11-19 21:22:32,416 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 qc→ap error=role_not_permitted
+2026-11-19 21:22:32,422 - app.crud.tasks - WARNING - TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=1 ap→qc_fb error=role_not_permitted
+2026-11-19 21:22:34,815 - app.utils.webhook_sender - WARNING - webhook 4xx: event_type=event.created status=400
+2026-11-19 21:22:34,826 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=1
+2026-11-19 21:22:34,827 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=2
+2026-11-19 21:22:34,828 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=3
+2026-11-19 21:22:34,829 - app.utils.webhook_sender - WARNING - webhook 5xx: event_type=event.created status=503 attempt=4
+2026-11-19 21:22:34,829 - app.utils.webhook_sender - WARNING - webhook failed after retries: event_type=event.created
+2026-11-19 21:22:34,839 - app.utils.webhook_sender - WARNING - webhook error: event_type=event.created error=RuntimeError: network down

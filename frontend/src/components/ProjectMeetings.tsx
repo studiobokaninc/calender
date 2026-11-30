@@ -18,7 +18,8 @@ import {
     Help as HelpIcon,
     Schedule as ScheduleIcon,
     Download as DownloadIcon,
-    People as PeopleIcon
+    People as PeopleIcon,
+    Edit as EditIcon
 } from '@mui/icons-material';
 import api from '../services/api';
 import { Meeting } from '../types';
@@ -49,6 +50,20 @@ const generatingLabel = (m: Meeting): string => {
     const p = progressOf(m);
     return p != null ? `議事録生成中 ${p}%` : '議事録生成中…';
 };
+
+// 箇条書き項目 ⇔ 編集用テキスト（1行1項目）
+const listToText = (items?: string[] | null): string => (items || []).join('\n');
+const textToList = (text: string): string[] => text.split('\n').map(l => l.trim()).filter(Boolean);
+
+interface MinutesForm {
+    title: string;
+    date: string; // YYYY-MM-DD
+    transcript: string;
+    decisions: string;
+    tasks: string;
+    discussion_points: string;
+    deadlines: string;
+}
 
 // 展開部に出す「生成中」パネル
 const GeneratingPanel: React.FC<{ meeting: Meeting }> = ({ meeting }) => {
@@ -95,6 +110,11 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
     // 参加者の後からの編集ダイアログ
     const [editAttendeesTarget, setEditAttendeesTarget] = useState<Meeting | null>(null);
     const [editAttendeesValue, setEditAttendeesValue] = useState<string[]>([]);
+
+    // 議事録内容の編集ダイアログ
+    const [editMinutesTarget, setEditMinutesTarget] = useState<Meeting | null>(null);
+    const [minutesForm, setMinutesForm] = useState<MinutesForm | null>(null);
+    const [savingMinutes, setSavingMinutes] = useState(false);
 
     const generatingCount = meetings.filter(isGenerating).length;
     const needsPolling = meetings.some(m => isGenerating(m) || (!m.transcript && m.status !== 'failed'));
@@ -165,6 +185,77 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
         } catch (err) {
             console.error('Failed to update attendees:', err);
             setSnackbar({ open: true, message: '参加者の更新に失敗しました', severity: 'error' });
+        }
+    };
+
+    // 議事録の内容（タイトル・実施日・要約・各リスト）を編集する（PATCH /api/meetings/{id}）
+    const handleOpenEditMinutes = (meeting: Meeting) => {
+        setMinutesForm({
+            title: meeting.title || '',
+            date: (meeting.date || '').slice(0, 10),
+            transcript: meeting.transcript || '',
+            decisions: listToText(meeting.decisions),
+            tasks: listToText(meeting.tasks),
+            discussion_points: listToText(meeting.discussion_points),
+            deadlines: listToText(meeting.deadlines),
+        });
+        setEditMinutesTarget(meeting);
+    };
+
+    const isMinutesFormDirty = (): boolean => {
+        if (!editMinutesTarget || !minutesForm) return false;
+        const m = editMinutesTarget;
+        return minutesForm.title !== (m.title || '')
+            || minutesForm.date !== (m.date || '').slice(0, 10)
+            || minutesForm.transcript !== (m.transcript || '')
+            || minutesForm.decisions !== listToText(m.decisions)
+            || minutesForm.tasks !== listToText(m.tasks)
+            || minutesForm.discussion_points !== listToText(m.discussion_points)
+            || minutesForm.deadlines !== listToText(m.deadlines);
+    };
+
+    const handleCloseEditMinutes = () => {
+        if (savingMinutes) return;
+        if (isMinutesFormDirty() && !window.confirm('編集内容が保存されていません。破棄してもよろしいですか？')) return;
+        setEditMinutesTarget(null);
+        setMinutesForm(null);
+    };
+
+    const handleSaveMinutes = async () => {
+        if (!editMinutesTarget || !minutesForm) return;
+        const m = editMinutesTarget;
+        const title = minutesForm.title.trim();
+        if (!title) {
+            setSnackbar({ open: true, message: 'タイトルを入力してください', severity: 'error' });
+            return;
+        }
+        const body: Record<string, unknown> = {
+            title,
+            transcript: minutesForm.transcript,
+            decisions: textToList(minutesForm.decisions),
+            tasks: textToList(minutesForm.tasks),
+            discussion_points: textToList(minutesForm.discussion_points),
+            deadlines: textToList(minutesForm.deadlines),
+        };
+        // 実施日は変更されたときだけ送る（元の時刻部分は維持する）
+        const origDate = (m.date || '').slice(0, 10);
+        if (minutesForm.date && minutesForm.date !== origDate) {
+            const timePart = (m.date || '').length > 10 ? String(m.date).slice(10) : 'T00:00:00';
+            body.date = `${minutesForm.date}${timePart}`;
+        }
+        setSavingMinutes(true);
+        try {
+            await api.patch(`/meetings/${m.id}`, body);
+            setSnackbar({ open: true, message: '議事録を更新しました', severity: 'success' });
+            setEditMinutesTarget(null);
+            setMinutesForm(null);
+            fetchMeetings(false);
+        } catch (err: any) {
+            console.error('Failed to update minutes:', err);
+            const detail = err?.response?.data?.detail;
+            setSnackbar({ open: true, message: typeof detail === 'string' ? detail : '議事録の更新に失敗しました', severity: 'error' });
+        } finally {
+            setSavingMinutes(false);
         }
     };
 
@@ -378,6 +469,15 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
                                     )}
                                     <IconButton
                                         size="small"
+                                        title={isGenerating(meeting) ? '生成中は編集できません' : '議事録を編集'}
+                                        disabled={isGenerating(meeting)}
+                                        onClick={(e) => { e.stopPropagation(); handleOpenEditMinutes(meeting); }}
+                                        sx={{ mr: 0.5 }}
+                                    >
+                                        <EditIcon fontSize="small" />
+                                    </IconButton>
+                                    <IconButton
+                                        size="small"
                                         title="参加者を編集"
                                         onClick={(e) => { e.stopPropagation(); handleOpenEditAttendees(meeting); }}
                                         sx={{ mr: 0.5 }}
@@ -395,7 +495,18 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
                             </AccordionSummary>
                             <AccordionDetails sx={{ bgcolor: 'background.paper', borderTop: '1px solid', borderColor: 'divider', p: 3 }}>
                                 <Grid container spacing={3}>
-                                    <Grid item xs={12}>
+                                    <Grid item xs={12} sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+                                        {!isGenerating(meeting) && (
+                                            <Button
+                                                size="small"
+                                                variant="outlined"
+                                                startIcon={<EditIcon fontSize="small" />}
+                                                onClick={() => handleOpenEditMinutes(meeting)}
+                                                sx={{ textTransform: 'none' }}
+                                            >
+                                                議事録を編集
+                                            </Button>
+                                        )}
                                         {meeting.audio_url && (
                                             <Button
                                                 size="small"
@@ -596,6 +707,71 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
                 <DialogActions>
                     <Button onClick={() => setEditAttendeesTarget(null)}>キャンセル</Button>
                     <Button variant="contained" onClick={handleSaveAttendees}>保存</Button>
+                </DialogActions>
+            </Dialog>
+
+            {/* 議事録内容の編集ダイアログ */}
+            <Dialog open={!!editMinutesTarget} onClose={handleCloseEditMinutes} maxWidth="md" fullWidth fullScreen={isMobile}>
+                <DialogTitle>議事録を編集</DialogTitle>
+                <DialogContent dividers>
+                    {minutesForm && (
+                        <Grid container spacing={2}>
+                            <Grid item xs={12} sm={8}>
+                                <TextField
+                                    fullWidth
+                                    label="会議のタイトル"
+                                    value={minutesForm.title}
+                                    onChange={(e) => setMinutesForm({ ...minutesForm, title: e.target.value })}
+                                />
+                            </Grid>
+                            <Grid item xs={12} sm={4}>
+                                <TextField
+                                    fullWidth
+                                    type="date"
+                                    label="実施日"
+                                    InputLabelProps={{ shrink: true }}
+                                    value={minutesForm.date}
+                                    onChange={(e) => setMinutesForm({ ...minutesForm, date: e.target.value })}
+                                />
+                            </Grid>
+                            <Grid item xs={12}>
+                                <TextField
+                                    fullWidth
+                                    multiline
+                                    minRows={6}
+                                    maxRows={16}
+                                    label="内容要約・文字起こし"
+                                    value={minutesForm.transcript}
+                                    onChange={(e) => setMinutesForm({ ...minutesForm, transcript: e.target.value })}
+                                />
+                            </Grid>
+                            {([
+                                ['decisions', '決定事項'],
+                                ['tasks', '課題・タスク'],
+                                ['discussion_points', '主要な論点'],
+                                ['deadlines', '期限・日程候補'],
+                            ] as [keyof MinutesForm, string][]).map(([key, label]) => (
+                                <Grid item xs={12} md={6} key={key}>
+                                    <TextField
+                                        fullWidth
+                                        multiline
+                                        minRows={3}
+                                        maxRows={10}
+                                        label={label}
+                                        helperText="1行に1項目（空行は無視されます）"
+                                        value={minutesForm[key]}
+                                        onChange={(e) => setMinutesForm({ ...minutesForm, [key]: e.target.value })}
+                                    />
+                                </Grid>
+                            ))}
+                        </Grid>
+                    )}
+                </DialogContent>
+                <DialogActions>
+                    <Button onClick={handleCloseEditMinutes} disabled={savingMinutes}>キャンセル</Button>
+                    <Button variant="contained" onClick={handleSaveMinutes} disabled={savingMinutes}>
+                        {savingMinutes ? <CircularProgress size={20} color="inherit" /> : '保存'}
+                    </Button>
                 </DialogActions>
             </Dialog>
 

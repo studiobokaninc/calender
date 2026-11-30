@@ -4,7 +4,6 @@ import {
   Autocomplete,
   Box,
   Button,
-  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -15,15 +14,17 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { PersonAdd as PersonAddIcon } from '@mui/icons-material';
+import { PersonAdd as PersonAddIcon, PersonRemove as PersonRemoveIcon } from '@mui/icons-material';
 import {
   addAdminDmParticipant,
   fetchAdminDmParticipants,
   fetchAdminDmLookupProjects,
+  removeAdminDmParticipant,
   fetchUsers,
   lookupAdminDmThreads,
   AdminDmLookupItem,
   AdminDmLookupProject,
+  AdminDmParticipant,
   AdminDmParticipants,
 } from '../../services/api';
 
@@ -65,6 +66,7 @@ const DmParticipantsAdmin: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedUser, setSelectedUser] = useState<UserOption | null>(null);
   const [confirmOpen, setConfirmOpen] = useState<boolean>(false);
+  const [removeTarget, setRemoveTarget] = useState<AdminDmParticipant | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [result, setResult] = useState<Result>(null);
 
@@ -159,6 +161,31 @@ const DmParticipantsAdmin: React.FC = () => {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const doRemove = async () => {
+    if (threadId == null || !removeTarget) return;
+    const target = removeTarget;
+    const name = target.name || `#${target.user_id}`;
+    setRemoveTarget(null);
+    setSubmitting(true);
+    setResult(null);
+    try {
+      await removeAdminDmParticipant(threadId, target.user_id);
+      // 外した後は一覧を再読込して実際の状態を表示する
+      setInfo(await fetchAdminDmParticipants(threadId));
+      setResult({ severity: 'success', text: `${name} さんをスレッド ${threadId} の参加者から外しました。` });
+    } catch (e: any) {
+      setResult({ severity: 'error', text: `${name} さんを外すのに失敗しました（${errorText(e)}）` });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const removeDisabledReason = (): string | null => {
+    if (isPair) return '1対1のスレッドは参加者を外せません';
+    if ((info?.participants.length ?? 0) <= 1) return '最後の1人は外せません';
+    return null;
   };
 
   return (
@@ -256,17 +283,38 @@ const DmParticipantsAdmin: React.FC = () => {
               このスレッドは他に{selectedTask.shared_task_count - 1}件のタスクと共用です。
             </Alert>
           )}
-          <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mb: 2 }}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, mb: 2 }}>
             {info.participants.length === 0 && (
               <Typography sx={{ fontSize: '0.9rem', color: 'text.secondary' }}>参加者はいません。</Typography>
             )}
-            {info.participants.map((p) => (
-              <Chip
-                key={p.user_id}
-                label={`${p.name || `#${p.user_id}`}${p.email ? `（${p.email}）` : ''}`}
-                sx={{ fontSize: '0.9rem', height: 32, maxWidth: '100%' }}
-              />
-            ))}
+            {info.participants.map((p) => {
+              const label = `${p.name || `#${p.user_id}`}${p.email ? `（${p.email}）` : ''}`;
+              const reason = removeDisabledReason();
+              return (
+                <Box key={p.user_id} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, minWidth: 0 }}>
+                  <Typography
+                    title={label}
+                    sx={{ fontSize: '0.95rem', flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  >
+                    {label}
+                  </Typography>
+                  {reason && (
+                    <Typography sx={{ fontSize: '0.85rem', color: 'text.secondary', flex: '0 0 auto' }}>{reason}</Typography>
+                  )}
+                  <Button
+                    size="small"
+                    color="error"
+                    variant="outlined"
+                    startIcon={<PersonRemoveIcon />}
+                    disabled={!!reason || submitting}
+                    onClick={() => setRemoveTarget(p)}
+                    sx={{ fontSize: '0.95rem', flex: '0 0 auto' }}
+                  >
+                    外す
+                  </Button>
+                </Box>
+              );
+            })}
           </Box>
 
           {isPair && (
@@ -321,6 +369,30 @@ const DmParticipantsAdmin: React.FC = () => {
           </Button>
           <Button variant="contained" onClick={doAdd} sx={{ fontSize: '0.95rem' }}>
             追加する
+          </Button>
+        </DialogActions>
+      </Dialog>
+      <Dialog open={removeTarget != null} onClose={() => setRemoveTarget(null)}>
+        <DialogTitle sx={{ fontSize: '1.1rem' }}>参加者を外す確認</DialogTitle>
+        <DialogContent>
+          <DialogContentText sx={{ fontSize: '1rem', color: 'text.primary' }}>
+            {removeTarget?.name || `#${removeTarget?.user_id}`} さんを
+            {selectedTask ? `「${taskLabel(selectedTask)}」のスレッド` : `スレッド ${threadId}`}の参加者から外します。
+            この人はこのスレッドの会話が見られなくなります。外しますか?
+          </DialogContentText>
+          {removeTarget && (removeTarget.assignee_of?.length ?? 0) > 0 && (
+            <Alert severity="warning" sx={{ fontSize: '0.95rem', mt: 2 }}>
+              この人は次のタスクの担当者です: {removeTarget.assignee_of!.map((t) => t.task_name || `タスク#${t.task_id}`).join('、')}。
+              外すとこのタスクのスレッドの通知が届かなくなります。
+            </Alert>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setRemoveTarget(null)} sx={{ fontSize: '0.95rem' }}>
+            キャンセル
+          </Button>
+          <Button variant="contained" color="error" onClick={doRemove} sx={{ fontSize: '0.95rem' }}>
+            外す
           </Button>
         </DialogActions>
       </Dialog>

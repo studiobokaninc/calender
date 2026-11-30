@@ -562,6 +562,8 @@ export interface AdminDmParticipant {
   user_id: number;
   name: string | null;
   email: string | null;
+  // cmd_739: この人が担当者になっているタスク(空=外してもタスク通知に影響しない)
+  assignee_of?: { task_id: number; task_name: string | null }[];
 }
 
 export interface AdminDmParticipants {
@@ -582,6 +584,16 @@ export const fetchAdminDmParticipants = async (threadId: number): Promise<AdminD
 
 export const addAdminDmParticipant = async (threadId: number, userId: number): Promise<AdminDmAddResult> =>
   (await api.post(`/api/admin/score/dm/threads/${threadId}/participants`, { user_id: userId })).data;
+
+export interface AdminDmRemoveResult {
+  thread_id: number;
+  user_id: number;
+  removed: boolean;
+  participants: AdminDmParticipant[];
+}
+
+export const removeAdminDmParticipant = async (threadId: number, userId: number): Promise<AdminDmRemoveResult> =>
+  (await api.delete(`/api/admin/score/dm/threads/${threadId}/participants/${userId}`)).data;
 
 // --- Score Admin: DM スレッドを案件名/タスク名で引く (cmd_738) ---
 export interface AdminDmThreadTask {

@@ -535,7 +535,10 @@ async def update_meeting_manual(
     update_dict.pop("error", None)
     for key, value in update_dict.items():
         setattr(db_meeting, key, value)
-        
+    if update_dict:
+        from ..timezone import now_jst_naive
+        db_meeting.updated_at = now_jst_naive()
+
     db.commit()
     db.refresh(db_meeting)
     

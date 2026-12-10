@@ -452,6 +452,29 @@ def _resolve_dm_thread_id(db: Session, participant_ids: List[int]) -> int:
 
     return new_tid
 
+def ensure_users_in_task_dm_thread(db: Session, task_id: int, user_ids, commit: bool = True) -> List[int]:
+    """cmd_774: タスク専用スレッド(task_dm_threads)に、未参加の user_ids を参加者として足す。
+    冪等・削除はしない。対応表にスレッドが無い/1対1符号(<10000000)なら何もしない。
+    users に実在せぬ id は足さぬ。足した user_id の一覧を返す。"""
+    ids = sorted({int(u) for u in user_ids if u})
+    if not ids or not task_id:
+        return []
+    row = db.query(models.TaskDmThread).filter(models.TaskDmThread.task_id == task_id).first()
+    if not row or row.thread_id < 10000000:
+        return []
+    have = {r[0] for r in db.query(models.DmThreadParticipant.user_id)
+            .filter(models.DmThreadParticipant.thread_id == row.thread_id).all()}
+    missing = [u for u in ids if u not in have]
+    if missing:
+        exist = {r[0] for r in db.query(models.User.id).filter(models.User.id.in_(missing)).all()}
+        missing = [u for u in missing if u in exist]
+    now = now_jst_naive()
+    for u in missing:
+        db.add(models.DmThreadParticipant(thread_id=row.thread_id, user_id=u, created_at=now))
+    if missing and commit:
+        db.commit()
+    return missing
+
 def _resolve_task_dm_thread_id(db: Session, participant_ids: List[int], task_id: int) -> int:
     """タスク専用のDMスレッドIDを取得または新規採番する（task_dm_threads 対応表）。
     対応表に task_id があればそれを返す（冪等）。無ければ >=10000000 で新採番し、
@@ -466,6 +489,8 @@ def _resolve_task_dm_thread_id(db: Session, participant_ids: List[int], task_id:
     for _ in range(3):
         row = db.query(models.TaskDmThread).filter(models.TaskDmThread.task_id == task_id).first()
         if row:
+            # cmd_774: 既存スレッドでも指定参加者の不足を足す(冪等・削除なし)
+            ensure_users_in_task_dm_thread(db, task_id, participants)
             return row.thread_id
 
         max_dm_tid = db.query(func.max(models.DirectMessage.thread_id)).scalar() or 0
@@ -484,6 +509,7 @@ def _resolve_task_dm_thread_id(db: Session, participant_ids: List[int], task_id:
             db.rollback()
             row = db.query(models.TaskDmThread).filter(models.TaskDmThread.task_id == task_id).first()
             if row:
+                ensure_users_in_task_dm_thread(db, task_id, participants)
                 return row.thread_id
     raise RuntimeError("タスク専用スレッドIDの採番に失敗しました")
 
@@ -787,6 +813,7 @@ def update_task(
     """
     change_time = now_jst_naive()
     original_due_date = db_task.due_date
+    original_assignee = db_task.assigned_to
     update_data = task_in.dict(exclude_unset=True)
     original_status = (
         db_task.status.value if hasattr(db_task.status, "value") else db_task.status
@@ -976,6 +1003,10 @@ def update_task(
 
     if db_task.shot_id is not None:
         _recalc_shot_status(db, db_task.shot_id)
+
+    # cmd_774: 担当者が変わったら専用スレッドへ新担当者を参加させる(旧担当者は外さぬ)。同一commitで確定。
+    if db_task.assigned_to != original_assignee:
+        ensure_users_in_task_dm_thread(db, db_task.id, [db_task.assigned_to], commit=False)
 
     db.commit()
     # cmd_731 五: 旧い値が送られていたら監査行を残す。★本処理の commit 後に呼ぶ(失敗しても巻き戻らぬ)。

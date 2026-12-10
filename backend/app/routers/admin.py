@@ -304,6 +304,9 @@ async def import_csv_data(
                 if changed:
                     task_obj.updated_at = now_jst_naive()
                     updated_task_ids.add(task_obj.id)
+                    # cmd_774: 担当変更時は専用スレッドへ新担当者を足す(commit は呼び出し側に任せる)
+                    from app.crud.tasks import ensure_users_in_task_dm_thread
+                    ensure_users_in_task_dm_thread(db, task_obj.id, [task_obj.assigned_to], commit=False)
                 # status / priority は既存タスクでは維持 (更新しない)
                 # 依存関係は二次パスで差分判定 (変化があれば更新扱い)
                 tasks_to_resolve_deps.append((task_obj, dep_names, False))

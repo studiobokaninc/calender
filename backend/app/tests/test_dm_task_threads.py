@@ -202,7 +202,10 @@ def test_t7_existing_row_returns_existing_thread(db, users, proj):
     db.commit()
 
     assert _resolve_task_dm_thread_id(db, pids, t.id) == 12345678
-    assert db.query(models.DmThreadParticipant).count() == 0
+    # cmd_774: 既存スレッドでも不足参加者を足す(旧仕様は0=足さぬ)。再取得しても増えぬ(冪等)。
+    assert db.query(models.DmThreadParticipant).count() == 2
+    assert _resolve_task_dm_thread_id(db, pids, t.id) == 12345678
+    assert db.query(models.DmThreadParticipant).count() == 2
 
 
 def test_t7_integrity_error_path_returns_winner_id(db, users, proj, monkeypatch):
@@ -235,7 +238,10 @@ def test_t7_integrity_error_path_returns_winner_id(db, users, proj, monkeypatch)
     assert _resolve_task_dm_thread_id(db, pids, t.id) == winner
     monkeypatch.undo()
     # 敗者の DTP 行は rollback で巻き戻っている
-    assert db.query(models.DmThreadParticipant).count() == 0
+    # cmd_774: 既存スレッドでも不足参加者を足す(旧仕様は0=足さぬ)。再取得しても増えぬ(冪等)。
+    assert db.query(models.DmThreadParticipant).count() == 2
+    assert _resolve_task_dm_thread_id(db, pids, t.id) == 12345678
+    assert db.query(models.DmThreadParticipant).count() == 2
     assert db.query(models.TaskDmThread).count() == 1
 
 

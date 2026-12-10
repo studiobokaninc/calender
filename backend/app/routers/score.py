@@ -689,6 +689,9 @@ def create_dm_thread(
         if thread_in.task_id:
             task_for_thread = db.query(models.Task).filter(models.Task.id == thread_in.task_id).first()
         if task_for_thread:
+            # cmd_774: 新規作成時も既存スレッド再取得時も、タスク現担当者を必ず参加者に含める
+            if task_for_thread.assigned_to and task_for_thread.assigned_to not in participants:
+                participants = list(participants) + [task_for_thread.assigned_to]
             thread_id = _resolve_task_dm_thread_id(db, participants, thread_in.task_id)
         else:
             thread_id = _resolve_dm_thread_id(db, participants)

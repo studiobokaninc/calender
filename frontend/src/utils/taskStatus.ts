@@ -207,7 +207,7 @@ export interface AllowedTransitionEntry {
 // backend/app/status_transitions.py _ROLE_REQUIRED_JP と同期。
 const ROLE_REQUIRED_LABEL_JP: Record<string, string> = {
   lead_or_above: 'Lead以上',
-  pm_or_above: 'PM以上',
+  pm_or_above: 'PM・Lead以上',
   director_or_above: 'Director以上',
 };
 

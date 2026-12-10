@@ -62,6 +62,22 @@ class TestPureTransitionLogic:
         body_none = st.explain_assignee_change(None)
         assert body_none["error"] == "role_not_permitted"
 
+    def test_lead_has_director_equivalent_permissions(self):
+        """2026-12-10 要望: lead はディレクターと同じ権限を持つ。"""
+        for to_status in st.ROLE_RULES:
+            assert st.explain_transition("wip", to_status, actor_role="lead") is None
+            assert st.explain_transition("wip", to_status, actor_role="リーダー") is None
+        assert st.ROLE_RANK["lead"] == st.ROLE_RANK["director"]
+        assert "lead" in st.roles_meeting_requirement("pm_or_above")
+        assert "lead" in st.roles_meeting_requirement("director_or_above")
+
+    def test_pm_keeps_assignee_change_after_lead_promotion(self):
+        """lead のランク引き上げで担当変更の閾値まで上がり、PM が弾かれる退行を防ぐ。"""
+        assert st.explain_assignee_change("pm") is None
+        assert set(st.roles_meeting_requirement("lead_or_above")) == {"director", "lead", "pm"}
+        body = st.explain_assignee_change("artist")
+        assert body["error"] == "role_not_permitted"
+
     def test_null_status_is_treated_as_mk(self):
         # status未設定は'mk'扱いとなり、無資格での移行が検知される
         body = st.explain_transition(None, "completed", actor_role="compositor")

@@ -233,3 +233,19 @@ def test_offline_project_filtering_for_general_user(client, db):
     # /api/me/projects/{id} on offline project: Director 割当があっても 403
     resp = client.get(f"/api/me/projects/{offline_proj.id}", headers=headers)
     assert resp.status_code == 403
+
+
+def test_lead_sees_whole_project_like_director(db, test_project):
+    """2026-12-10 要望: lead は pm/director と同じくプロジェクト全体の可視範囲に入る。"""
+    from app.routers.score import _get_pm_director_project_ids
+    lead = models.User(username="lead_vis", email="lead_vis@example.com", hashed_password="x", role="user")
+    artist = models.User(username="artist_vis", email="artist_vis@example.com", hashed_password="x", role="user")
+    db.add_all([lead, artist])
+    db.commit()
+    db.add_all([
+        models.ScoreUserRole(user_id=lead.id, project_id=test_project.id, role="lead"),
+        models.ScoreUserRole(user_id=artist.id, project_id=test_project.id, role="artist"),
+    ])
+    db.commit()
+    assert _get_pm_director_project_ids(db, lead.id) == [test_project.id]
+    assert _get_pm_director_project_ids(db, artist.id) == []

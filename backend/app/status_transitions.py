@@ -29,7 +29,8 @@ class TransitionError(Exception):
 # ============================================================
 # 1. 役職ルール (to_status 単独キー)
 # ============================================================
-ROLE_RANK: dict[str, int] = {"director": 40, "pm": 30, "lead": 20, "compositor": 10, "artist": 10, "help": 10}
+# 2026-12-10 要望: リーダー(lead)はディレクターと同じ権限。lead は director と同ランク(40)。
+ROLE_RANK: dict[str, int] = {"director": 40, "lead": 40, "pm": 30, "compositor": 10, "artist": 10, "help": 10}
 
 ROLE_RULES: dict[str, str] = {
     "wt": "pm_or_above",
@@ -95,14 +96,15 @@ def normalize_role(raw: Optional[str]) -> Optional[str]:
 
 
 _ROLE_MIN_RANK: dict[str, int] = {
-    "lead_or_above": ROLE_RANK["lead"],
+    # lead のランクを 40 に上げても PM(30) が担当変更できるよう、閾値は 20 に固定(ROLE_RANK["lead"] に連動させない)
+    "lead_or_above": 20,
     "pm_or_above": ROLE_RANK["pm"],
     "director_or_above": ROLE_RANK["director"],
 }
 
 _ROLE_REQUIRED_JP: dict[str, str] = {
     "lead_or_above": "Lead以上",
-    "pm_or_above": "PM以上",
+    "pm_or_above": "PM・Lead以上",
     "director_or_above": "Director以上",
 }
 

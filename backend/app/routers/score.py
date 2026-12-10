@@ -22,8 +22,9 @@ router = APIRouter(prefix="/api", tags=["score"])
 
 def _get_pm_director_project_ids(db: Session, actor_id: int) -> List[int]:
     """
-    ある actor が PM または Director として設定されているプロジェクトID を返す。
-    score_user_roles テーブルで role が 'pm' または 'director' のエントリを検索する。
+    ある actor が PM / Director / Lead として設定されているプロジェクトID を返す。
+    score_user_roles テーブルで role が 'pm' / 'director' / 'lead' のエントリを検索する
+    (lead は 2026-12-10 の要望でディレクターと同権限)。
 
     注意: 以前は User.role in ('pm', 'admin') の場合に全 online プロジェクトを返す
     ショートカットが存在したが、以下の副作用があったため廃止した:
@@ -33,7 +34,8 @@ def _get_pm_director_project_ids(db: Session, actor_id: int) -> List[int]:
     """
     roles = db.query(models.ScoreUserRole).filter(
         models.ScoreUserRole.user_id == actor_id,
-        models.ScoreUserRole.role.in_(['pm', 'director'])
+        # 2026-12-10: lead はディレクターと同権限のため、プロジェクト全体の可視範囲にも含める
+        models.ScoreUserRole.role.in_(['pm', 'director', 'lead'])
     ).all()
     return [r.project_id for r in roles]
 

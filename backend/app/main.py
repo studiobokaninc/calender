@@ -7,10 +7,8 @@ import sys
 import os
 import logging
 import mimetypes
-import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 from dotenv import load_dotenv
 load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
 
@@ -118,30 +116,15 @@ def cleanup_orphaned_meetings():
 
     'processing' はバックグラウンド解析タスクがプロセスと共に確実に死んでいるため無条件で failed にする。
     'recording' はブラウザ録音がDBの status=='recording' だけを見て継続・完了できる設計のため、
-    --reload等でバックエンドが再起動しただけの録音中の会議を巻き込んでfailed化しないよう、
-    temp_audio のチャンク最終更新時刻が新しい（=まだ録音中の可能性が高い）ものは触らずに残す。
+    ここでは音声が1つも届いていない古いものだけを failed にする。音声があるものは、
+    recording_recovery の監視ループが無通信を確認してから自動で確定(結合＋解析)する。
     """
     from .database import SessionLocal
     from . import models
     from .timezone import now_jst_naive
+    from .services import recording_recovery
 
     logger = logging.getLogger(__name__)
-    temp_audio_dir = Path(__file__).resolve().parent.parent / "temp_audio"
-    stale_threshold_seconds = 2 * 60 * 60  # 2時間
-
-    def is_recording_stale(meeting_uuid: Optional[str]) -> bool:
-        if not meeting_uuid:
-            return True
-        chunk_dir = temp_audio_dir / f"temp_{meeting_uuid}"
-        if not chunk_dir.exists():
-            return True
-        try:
-            latest_mtime = max((p.stat().st_mtime for p in chunk_dir.glob("chunk_*")), default=None)
-        except OSError:
-            return True
-        if latest_mtime is None:
-            return True
-        return (time.time() - latest_mtime) > stale_threshold_seconds
 
     with SessionLocal() as db:
         try:
@@ -168,11 +151,12 @@ def cleanup_orphaned_meetings():
                 models.Meeting.status == "recording"
             ).all()
             for m in recording:
-                if is_recording_stale(m.uuid):
+                idle, chunk_count = recording_recovery.recording_activity(m)
+                if chunk_count == 0 and idle >= recording_recovery.auto_finalize_idle_sec():
                     m.status = "failed"
-                    logger.warning(f"Cleaned up orphaned meeting {m.id} (status reset from 'recording' to 'failed' on startup: no recent chunk activity)")
+                    logger.warning(f"Cleaned up orphaned meeting {m.id} (status reset from 'recording' to 'failed' on startup: no audio received)")
                 else:
-                    logger.info(f"Meeting {m.id} left as 'recording' on startup (recent chunk activity, likely still in progress)")
+                    logger.info(f"Meeting {m.id} left as 'recording' on startup ({chunk_count} chunks, idle {idle:.0f}s)")
 
             if processing or recording:
                 db.commit()
@@ -191,6 +175,8 @@ async def lifespan(app):
                 asyncio.create_task(minutes_agent.rearm_watchdogs())
             except Exception as e:
                 logging.getLogger(__name__).warning(f"minutes-agent watchdog の再設定をスキップしました: {e}")
+            from .services.recording_recovery import abandoned_recording_loop
+            asyncio.create_task(abandoned_recording_loop())
             print("Main: RAGサービスの初期化(インデックス読み込み)を開始します。これには数分かかる場合があります...")
             from .services.rag import rag_service
             await rag_service._ensure_initialized()

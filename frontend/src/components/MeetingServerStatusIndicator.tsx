@@ -43,6 +43,12 @@ export interface ActiveMeetingItem {
   attendees: string[];
   analysis_progress: number | null;
   analysis_backend: string | null;
+  /** 録音中のみ: 録音元ブラウザとの最終通信からの秒数 */
+  idle_seconds: number | null;
+  /** 録音中のみ: サーバーに届いた音声チャンク数（1個≒1分） */
+  chunk_count: number | null;
+  /** 録音元ブラウザの通信が途絶え、ここから録音を確定できる */
+  can_finalize: boolean;
 }
 
 export interface ActiveStatusResponse {
@@ -64,6 +70,8 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
   const [openDialog, setOpenDialog] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
+  const [finalizingId, setFinalizingId] = useState<number | null>(null);
+  const [finalizeMessage, setFinalizeMessage] = useState<{ severity: 'success' | 'error'; text: string } | null>(null);
   const pollTimerRef = useRef<NodeJS.Timeout | null>(null);
   const prevActiveCountRef = useRef<number>(0);
 
@@ -111,6 +119,25 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
       window.removeEventListener('focus', handleFocus);
     };
   }, [fetchStatus]);
+
+  // 録音元ブラウザが閉じられた録音を、サーバーに届いている音声で確定する
+  const handleFinalize = async (meetingId: number) => {
+    setFinalizingId(meetingId);
+    setFinalizeMessage(null);
+    try {
+      const res = await api.post(`/meetings/${meetingId}/record/finalize`, new FormData());
+      setFinalizeMessage({
+        severity: res.data.status === 'no_data' ? 'error' : 'success',
+        text: res.data.message,
+      });
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail;
+      setFinalizeMessage({ severity: 'error', text: typeof detail === 'string' ? detail : '録音の確定に失敗しました。' });
+    } finally {
+      setFinalizingId(null);
+      fetchStatus();
+    }
+  };
 
   const hasTasks = !!data?.has_active_tasks;
   const recordingCount = data?.recording_count ?? 0;
@@ -553,6 +580,12 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
             </Paper>
           </Box>
 
+          {finalizeMessage && (
+            <Alert severity={finalizeMessage.severity} sx={{ mb: 2 }} onClose={() => setFinalizeMessage(null)}>
+              {finalizeMessage.text}
+            </Alert>
+          )}
+
           {/* タスク一覧 */}
           <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5, display: 'flex', alignItems: 'center', gap: 1 }}>
             <span>アクティブなタスク詳細一覧</span>
@@ -637,7 +670,7 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
 
                         <Box sx={{ textAlign: 'right', flexShrink: 0 }}>
                           <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                            開始/更新: {formatTimeAgo(item.updated_at || item.created_at)}
+                            {isRecording ? '開始' : '開始/更新'}: {formatTimeAgo(item.updated_at || item.created_at)}
                           </Typography>
                           {item.analysis_progress != null && !isRecording && (
                             <Typography variant="caption" sx={{ fontWeight: 800, color: 'primary.main' }}>
@@ -646,6 +679,31 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
                           )}
                         </Box>
                       </Box>
+
+                      {isRecording && (
+                        <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                          受信済み音声: 約{item.chunk_count ?? 0}分
+                          {item.idle_seconds != null && ` / 最終通信: ${Math.floor(item.idle_seconds / 60)}分前`}
+                        </Typography>
+                      )}
+                      {item.can_finalize && (
+                        <Alert
+                          severity="warning"
+                          sx={{ mt: 1 }}
+                          action={
+                            <Button
+                              color="inherit"
+                              size="small"
+                              disabled={finalizingId !== null}
+                              onClick={() => handleFinalize(item.id)}
+                            >
+                              録音を確定して議事録作成
+                            </Button>
+                          }
+                        >
+                          録音元のブラウザとの通信が途絶えています。ブラウザが閉じられた可能性があります。
+                        </Alert>
+                      )}
 
                       <Divider sx={{ my: 1 }} />
 

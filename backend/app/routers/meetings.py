@@ -15,6 +15,7 @@ from ..database import get_db, SessionLocal
 from ..security import get_current_user, get_current_user_for_audio, get_current_user_or_agent_for_audio, get_meeting_write_principal, verify_minutes_agent_token
 import logging
 from ..services.llm import get_llm_client
+from ..services import recording_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +347,13 @@ def get_active_meetings_status(
                     attendee_list.append(a)
         attendee_list = [a for a in attendee_list if a]
 
+        # 録音中のみ: ブラウザとの最終通信からの経過と受信済み音声量（1チャンク≒1分）
+        idle_seconds = None
+        chunk_count = None
+        if m.status == "recording":
+            idle, chunk_count = recording_recovery.recording_activity(m)
+            idle_seconds = int(idle) if idle != float("inf") else None
+
         meetings_data.append({
             "id": m.id,
             "project_id": m.project_id,
@@ -357,7 +365,13 @@ def get_active_meetings_status(
             "updated_at": m.updated_at.isoformat() if m.updated_at else None,
             "attendees": attendee_list,
             "analysis_progress": m.analysis_progress,
-            "analysis_backend": m.analysis_backend
+            "analysis_backend": m.analysis_backend,
+            "idle_seconds": idle_seconds,
+            "chunk_count": chunk_count,
+            "can_finalize": (
+                m.status == "recording"
+                and (idle_seconds is None or idle_seconds >= recording_recovery.MANUAL_FINALIZE_IDLE_SEC)
+            ),
         })
 
     return {
@@ -643,11 +657,12 @@ async def upload_audio_chunk(
         raise HTTPException(status_code=404, detail="会議が見つかりません")
     # 'failed' も許容する: バックエンド再起動時のクリーンアップ等で recording→failed になった後でも、
     # temp_audio に残っているチャンクへ復旧アップロードできるようにするため。
-    if db_meeting.status not in ("recording", "failed"):
+    # ブラウザ不在のまま確定した録音も、後から戻ってきた未送信チャンクを受け付ける。
+    if db_meeting.status not in ("recording", "failed") and not recording_recovery.is_retained(db_meeting.uuid):
         raise HTTPException(status_code=400, detail="この会議は録音中ではありません")
 
     # 一時保存先ディレクトリ: temp_audio/temp_{uuid}/chunk_{chunk_index}
-    temp_dir = BASE_DIR / "temp_audio" / f"temp_{db_meeting.uuid}"
+    temp_dir = recording_recovery.chunk_dir(db_meeting.uuid)
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     chunk_file_path = temp_dir / f"chunk_{chunk_index}"
@@ -659,6 +674,81 @@ async def upload_audio_chunk(
         raise HTTPException(status_code=500, detail="チャンクの保存に失敗しました")
 
     return {"status": "ok", "chunk_index": chunk_index}
+
+
+@root_router.post("/{meeting_id}/record/heartbeat")
+def recording_heartbeat(
+    meeting_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """録音中のブラウザが生きていることを通知する（一時停止中はチャンクが届かないため）"""
+    db_meeting = db.query(models.Meeting).filter(models.Meeting.id == meeting_id).first()
+    if not db_meeting:
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+    if db_meeting.status == "recording" and db_meeting.uuid:
+        recording_recovery.touch_heartbeat(db_meeting.uuid)
+    return {"status": db_meeting.status}
+
+
+@root_router.post("/{meeting_id}/record/finalize")
+def finalize_recording(
+    meeting_id: int,
+    background_tasks: BackgroundTasks,
+    force: bool = Form(False),
+    attendees: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """録音元のブラウザが無くても、サーバーに届いているチャンクで録音を確定する。
+
+    force は録音元ブラウザ自身の復旧用。それ以外（他の端末からの操作）では、
+    進行中の録音を誤って打ち切らないよう、通信が途絶えている場合だけ受け付ける。
+    """
+    db_meeting = db.query(models.Meeting).filter(models.Meeting.id == meeting_id).first()
+    if not db_meeting:
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+
+    meeting_uuid = db_meeting.uuid
+    if db_meeting.status == "processing":
+        raise HTTPException(status_code=409, detail="この録音は現在処理中です。完了してからもう一度お試しください。")
+    if db_meeting.status not in ("recording", "failed") and not (
+        meeting_uuid and recording_recovery.has_chunks_after_finalize(meeting_uuid)
+    ):
+        return {"status": "already_finalized", "message": "この録音はすでに確定済みです。"}
+
+    idle, chunk_count = recording_recovery.recording_activity(db_meeting)
+    if db_meeting.status == "recording" and not force and idle < recording_recovery.MANUAL_FINALIZE_IDLE_SEC:
+        raise HTTPException(
+            status_code=409,
+            detail="録音元のブラウザがまだ通信中です。録音している端末で停止してください。"
+        )
+
+    if chunk_count == 0:
+        db_meeting.status = "failed"
+        db.commit()
+        return {"status": "no_data", "message": "サーバーに音声データが届いていません。"}
+
+    attendee_names = _parse_attendee_names(attendees)
+    if attendee_names:
+        db_meeting.attendees = [{"name": n} for n in attendee_names]
+        db.commit()
+
+    temp_dir = recording_recovery.chunk_dir(meeting_uuid)
+    if not force or recording_recovery.is_retained(meeting_uuid):
+        recording_recovery.mark_retained(meeting_uuid)
+    if not recording_recovery.claim_for_processing(db, meeting_id, ["recording", "failed", "completed"]):
+        raise HTTPException(status_code=409, detail="この録音は現在処理中です。完了してからもう一度お試しください。")
+
+    last_chunk = recording_recovery.list_chunks(temp_dir)[-1]
+    background_tasks.add_task(
+        process_concat_and_analyze,
+        meeting_id=meeting_id,
+        temp_dir_path=str(temp_dir),
+        total_chunks=recording_recovery.chunk_index(last_chunk) + 1,
+        force=True
+    )
+    return {"status": "processing", "chunk_count": chunk_count, "message": "録音を確定し、議事録の作成を開始しました。"}
 
 
 @root_router.post("/{meeting_id}/record/complete")
@@ -677,10 +767,12 @@ async def complete_recording(
         raise HTTPException(status_code=404, detail="会議が見つかりません")
     # 'failed' も許容する: バックエンド再起動時のクリーンアップ等で recording→failed になった後でも、
     # temp_audio に残っているチャンクから復旧・完了できるようにするため。
-    if db_meeting.status not in ("recording", "failed"):
+    # 'completed' は、自動確定された後も録音を続けていたブラウザが停止した場合のみ（チャンクが残っている）。
+    retained = recording_recovery.is_retained(db_meeting.uuid)
+    if db_meeting.status not in ("recording", "failed") and not (db_meeting.status == "completed" and retained):
         raise HTTPException(status_code=400, detail="この会議は録音完了処理を行えません")
 
-    temp_dir = BASE_DIR / "temp_audio" / f"temp_{db_meeting.uuid}"
+    temp_dir = recording_recovery.chunk_dir(db_meeting.uuid)
     
     # チャンクの存在確認
     existing_indices = set()
@@ -706,6 +798,8 @@ async def complete_recording(
         db_meeting.attendees = [{"name": n} for n in attendee_names]
 
     # ステータスを processing に更新
+    if retained:
+        recording_recovery.mark_retained(db_meeting.uuid)
     db_meeting.status = "processing"
     db.commit()
 
@@ -749,15 +843,20 @@ async def process_concat_and_analyze(
         # ----------------------------------------------------
         # PHASE 2: ffmpegによる音声結合処理 (DBセッションなし)
         # ----------------------------------------------------
-        chunk_files = sorted(
-            temp_dir.glob("chunk_*"),
-            key=lambda p: int(p.stem.split("_")[1])
+        # ffmpeg の実行パスチェック
+        ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
+
+        all_chunks = recording_recovery.list_chunks(temp_dir)
+        chunk_files, broken_chunks = await asyncio.to_thread(
+            recording_recovery.split_playable_chunks, ffmpeg_exe, all_chunks
         )
+        if broken_chunks:
+            logger.warning(f"Meeting {meeting_id}: 破損チャンクを除外して結合します: {[p.name for p in broken_chunks]}")
         if not chunk_files:
             raise Exception("結合可能な音声チャンクファイルがサーバー上に存在しません。")
             
         missing_chunk_indexes = []
-        existing_indices = {int(p.stem.split("_")[1]) for p in chunk_files}
+        existing_indices = {recording_recovery.chunk_index(p) for p in chunk_files}
         for idx in range(total_chunks):
             if idx not in existing_indices:
                 missing_chunk_indexes.append(idx)
@@ -778,28 +877,34 @@ async def process_concat_and_analyze(
                 f.write(f"file '{escaped_path}'\n")
                 
         ensure_audio_dir()
-        
-        # ffmpeg の実行パスチェック
-        ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
-        
+
+        # 途中で失敗した不完全なファイルを完成品として扱わないよう、別名で作ってから置き換える
+        partial_audio_path = AUDIO_DIR / f"{uuid_str}.part.webm"
+
         cmd = [
             ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", 
             "-i", str(concat_list_path),
             "-c:a", "libopus", "-b:a", "64k", "-ar", "48000",
-            str(output_audio_path)
+            str(partial_audio_path)
         ]
-        
+        # 長時間録音でも打ち切られないよう、チャンク数(≒分)に応じて延ばす
+        concat_timeout = max(1800, len(chunk_files) * 3)
+
         # 重要: asyncio.create_subprocess_exec は稼働中uvicornワーカーのイベントループ上で
         # Windows 上 NotImplementedError(空)になり必ず失敗する（whisper/split と同じ地雷）。
         # 実績のある subprocess.run + asyncio.to_thread（イベントループを塞がずスレッドで実行）に統一する。
         def _run_concat():
             return subprocess.run(
                 cmd, capture_output=True, text=True,
-                encoding="utf-8", errors="ignore", timeout=1800,
+                encoding="utf-8", errors="ignore", timeout=concat_timeout,
             )
         proc = await asyncio.to_thread(_run_concat)
         if proc.returncode != 0:
-            raise Exception(f"ffmpeg concat failed: {(proc.stderr or '')[:1000]}")
+            raise Exception(f"ffmpeg concat failed: {(proc.stderr or '')[-1000:]}")
+        if "Impossible to open" in (proc.stderr or ""):
+            # 終了コード0でも以降の音声が捨てられている
+            raise Exception("ffmpeg concat が途中のチャンクで打ち切られました。")
+        os.replace(partial_audio_path, output_audio_path)
 
         # ----------------------------------------------------
         # PHASE 3: 音声パスの更新 (DBセッション2)
@@ -835,7 +940,9 @@ async def process_concat_and_analyze(
 
         # 成功時のみ一時チャンクを削除する（結合済み音声が復旧元として残る）。
         # 失敗時・途中再起動時はチャンクを保持し、後から再解析(復旧)できるようにする。
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        # ブラウザ不在で確定した録音と破損チャンクを含む録音は、追加復旧できるよう残す。
+        if not broken_chunks and not recording_recovery.is_retained(uuid_str):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     except Exception as e:
         logger.exception(f"Failed to process and analyze meeting {meeting_id}")
@@ -928,11 +1035,11 @@ async def reanalyze_meeting(
 
     # 2) 結合済みが無ければ録音チャンクから結合＋解析
     if uuid_str:
-        temp_dir = BASE_DIR / "temp_audio" / f"temp_{uuid_str}"
+        temp_dir = recording_recovery.chunk_dir(uuid_str)
         if temp_dir.exists():
-            chunks = list(temp_dir.glob("chunk_*"))
+            chunks = recording_recovery.list_chunks(temp_dir)
             if chunks:
-                total = max(int(p.stem.split("_")[1]) for p in chunks) + 1
+                total = recording_recovery.chunk_index(chunks[-1]) + 1
                 db_meeting.status = "processing"
                 db.commit()
                 background_tasks.add_task(

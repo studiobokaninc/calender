@@ -150,6 +150,20 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     };
   }, [isRecording, isSaving]);
 
+  // 録音中であることをサーバーへ定期通知する。途絶えるとサーバー側が録音を自動確定するため、
+  // チャンクが発生しない一時停止中も送り続ける。
+  useEffect(() => {
+    if (!isRecording || !activeMeetingId) return;
+    const sendHeartbeat = () => {
+      api.post(`/meetings/${activeMeetingId}/record/heartbeat`).catch((e) => {
+        console.warn('Recording heartbeat failed:', e);
+      });
+    };
+    sendHeartbeat();
+    const id = setInterval(sendHeartbeat, 60000);
+    return () => clearInterval(id);
+  }, [isRecording, activeMeetingId]);
+
   // 録音中または保存中にブラウザを閉じる・他サイトへ移動する・リロードする場合の警告ダイアログ
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -320,7 +334,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     } catch (err: any) {
       console.error('Failed to start recording:', err);
       if (err.response?.status === 409) {
-        setError('現在このプロジェクトで別の会議が録音中です。完了してから開始してください。');
+        setError('現在このプロジェクトで別の会議が録音中です。録音元のブラウザが閉じられている場合は、画面上部の「録音中」表示から録音を確定できます。');
       } else {
         setError('マイクの使用許可がないか、録音セッションの開始に失敗しました。');
       }
@@ -431,12 +445,14 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
         return;
       }
       // ネットワーク切断などの場合はリトライ（最大10回、指数バックオフ・上限30秒）
-      if (attempt <= 10 && isRecording) {
+      // 注意: ここで isRecording を見てはいけない。録音開始時のクロージャの値(false)のままで、
+      // 一度もリトライされなくなる。
+      if (attempt <= 10) {
         const delay = Math.min(5000 * attempt, 30000);
         setTimeout(() => {
           uploadChunk(mId, index, blob, attempt + 1);
         }, delay);
-      } else if (attempt > 10) {
+      } else {
         // リトライを使い切った。チャンクはIndexedDBに残っているので消失はしないが、
         // 従来はここで無言で諦めていたため画面上に見える形で知らせる。
         setChunkUploadFailures(prev => prev + 1);
@@ -591,62 +607,43 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     const attendeeNames = pendingRecording.attendees || [];
 
     try {
+      // 端末に残っている未送信チャンクを先に送る（失敗時は端末側のデータを消さずに中断する）
       const unsent = await getUnsentChunks(mId);
-
-      if (unsent.length === 0) {
-        // 未送信チャンクがない場合は、推測される最大インデックスで完了を試みる
-        // (完了処理はサーバー側で存在するファイルのみで結合される)
-        const completeData = new FormData();
-        completeData.append('total_chunks', '1000'); // 十分に大きな値
-        completeData.append('force', 'true');
-        completeData.append('attendees', JSON.stringify(attendeeNames));
-        await api.post(`/meetings/${mId}/record/complete`, completeData);
-      } else {
-        // 残っているチャンクをアップロード
-        for (const item of unsent) {
-          const formData = new FormData();
-          formData.append('file', item.blob, `chunk_${item.index}.webm`);
-          formData.append('chunk_index', item.index.toString());
-
-          await api.post(`/meetings/${mId}/record/chunk`, formData, {
-            headers: { 'Content-Type': 'multipart/form-data' }
-          });
-          await deleteChunk(mId, item.index);
-        }
-
-        // 最大インデックスを取得して完了
-        const maxIndex = Math.max(...unsent.map(u => u.index));
-        const completeData = new FormData();
-        completeData.append('total_chunks', (maxIndex + 1).toString());
-        completeData.append('force', 'true');
-        completeData.append('attendees', JSON.stringify(attendeeNames));
-        await api.post(`/meetings/${mId}/record/complete`, completeData);
+      for (const item of unsent) {
+        const formData = new FormData();
+        formData.append('file', item.blob, `chunk_${item.index}.webm`);
+        formData.append('chunk_index', item.index.toString());
+        await api.post(`/meetings/${mId}/record/chunk`, formData, {
+          headers: { 'Content-Type': 'multipart/form-data' }
+        });
+        await deleteChunk(mId, item.index);
       }
 
-      // 復旧完了クリーンアップ
-      localStorage.removeItem('current_recording');
-      await clearMeetingChunks(mId);
-      setPendingRecording(null);
-      onRecordingComplete();
-      alert('中断された録音データの復旧・解析依頼が完了しました。');
-    } catch (err) {
-      console.error('Failed to recover recording via record/complete, falling back to reanalyze:', err);
-      // record/complete が失敗する場合（例: バックエンド再起動時のクリーンアップで
-      // status が recording/failed 以外に変わってしまった等）でも、サーバー側に残っている
-      // temp_audio のチャンクからステータス不問で復旧できる /reanalyze を試す。
-      try {
+      const finalizeData = new FormData();
+      finalizeData.append('force', 'true');
+      finalizeData.append('attendees', JSON.stringify(attendeeNames));
+      const res = await api.post(`/meetings/${mId}/record/finalize`, finalizeData);
+
+      if (res.data.status === 'no_data') {
+        // チャンクが無くても結合済み音声が残っていれば再解析できる
         const reanalyzeData = new FormData();
         reanalyzeData.append('attendees', JSON.stringify(attendeeNames));
         await api.post(`/projects/${projectId}/meetings/${mId}/reanalyze`, reanalyzeData);
-        localStorage.removeItem('current_recording');
-        await clearMeetingChunks(mId);
-        setPendingRecording(null);
-        onRecordingComplete();
-        alert('サーバーに残っている録音データから復旧・再解析を開始しました。');
-      } catch (err2) {
-        console.error('Failed to recover recording via reanalyze fallback:', err2);
-        setError('録音データの復旧に失敗しました。サーバーに接続できないか、データが既に失われている可能性があります。');
       }
+
+      localStorage.removeItem('current_recording');
+      setPendingRecording(null);
+      window.dispatchEvent(new CustomEvent('meetingStatusChanged'));
+      onRecordingComplete();
+      alert(
+        res.data.status === 'already_finalized'
+          ? 'この録音はサーバー側ですでに確定済みです。会議一覧から議事録を確認してください。'
+          : '中断された録音データの復旧・解析依頼が完了しました。'
+      );
+    } catch (err: any) {
+      console.error('Failed to recover recording:', err);
+      const detail = err?.response?.data?.detail;
+      setError(`録音データの復旧に失敗しました。${typeof detail === 'string' ? detail : 'サーバーに接続できない可能性があります。'}（未送信のデータは端末に残っています）`);
     } finally {
       setIsRecovering(false);
     }
@@ -658,8 +655,12 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     if (window.confirm('未送信の録音データを破棄しますか？この操作は取り消せません。')) {
       const mId = pendingRecording.meetingId;
       try {
-        // サーバー側のレコードも削除を試みる
-        await api.delete(`/projects/${projectId}/meetings/${mId}`);
+        // サーバー側のレコードも削除を試みる（自動確定済みの議事録は消さない）
+        // 単体取得は /api 付きのルートしか無く、プロキシが先頭の /api を1つ外すため重ねて指定する
+        const { data } = await api.get(`/api/meetings/${mId}`);
+        if (data.status === 'recording' || data.status === 'failed') {
+          await api.delete(`/projects/${projectId}/meetings/${mId}`);
+        }
       } catch (e) {
         console.warn('Failed to delete pending meeting on server:', e);
       }

@@ -178,9 +178,13 @@ async def lifespan(app):
             from .services.recording_recovery import abandoned_recording_loop
             asyncio.create_task(abandoned_recording_loop())
             print("Main: RAGサービスの初期化(インデックス読み込み)を開始します。これには数分かかる場合があります...")
-            from .services.rag import rag_service
-            await rag_service._ensure_initialized()
-            print("Main: RAGサービスの初期化が完了しました。")
+            # RAG（LLMサーバー依存）が失敗しても、後続の自動バックアップ・Google同期は必ず起動する
+            try:
+                from .services.rag import rag_service
+                await rag_service._ensure_initialized()
+                print("Main: RAGサービスの初期化が完了しました。")
+            except Exception as e:
+                print(f"Main: RAGサービスの初期化に失敗しました（AI検索系の機能のみ使えません）: {e}")
             from .services.auto_backup import auto_backup_loop
             asyncio.create_task(auto_backup_loop())
             from .services.google_sync import google_pull_loop

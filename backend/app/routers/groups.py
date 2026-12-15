@@ -98,3 +98,19 @@ async def remove_user_from_group_endpoint(
     if crud.remove_user_from_group(db=db, user_id=user_id, group_id=group_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User-group relationship not found")
     return None
+
+
+@router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_group_endpoint(
+    group_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(security.get_current_active_admin)
+):
+    """グループを削除し、メンバーの割り当ても解除する（管理者のみ）"""
+    db_group = crud.get_group(db=db, group_id=group_id)
+    if db_group is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="グループが見つかりません")
+    # SQLite の外部キー制約は無効なので、割り当ては明示的に消す
+    db.query(models.UserGroup).filter(models.UserGroup.group_id == group_id).delete(synchronize_session=False)
+    crud.delete_group(db=db, db_group=db_group)
+    return None

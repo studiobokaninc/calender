@@ -185,11 +185,13 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
         if (!editAttendeesTarget) return;
         const meetingId = editAttendeesTarget.id;
         const names = editAttendeesValue.map(a => a.trim()).filter(Boolean);
-        setEditAttendeesTarget(null);
         try {
-            await api.patch(`/meetings/${meetingId}`, {
+            // PATCH は /api 付きのルートしか無いため /api を重ねる（docs/d1_api_prefix_note.md）
+            await api.patch(`/api/meetings/${meetingId}`, {
                 attendees: names.map(n => ({ name: n }))
             });
+            // 失敗時に入力が消えないよう、保存できてから閉じる
+            setEditAttendeesTarget(null);
             setSnackbar({ open: true, message: '参加者を更新しました', severity: 'success' });
             fetchMeetings(false);
         } catch (err) {
@@ -255,7 +257,7 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
         }
         setSavingMinutes(true);
         try {
-            await api.patch(`/meetings/${m.id}`, body);
+            await api.patch(`/api/meetings/${m.id}`, body);
             setSnackbar({ open: true, message: '議事録を更新しました', severity: 'success' });
             setEditMinutesTarget(null);
             setMinutesForm(null);

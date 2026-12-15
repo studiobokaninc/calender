@@ -274,31 +274,62 @@ async def agent_job_status(meeting_id: int) -> Optional[Dict[str, Any]]:
     return None
 
 
-async def _watchdog(meeting_id: int, audio_path: str, api_key: Optional[str]) -> None:
-    """エージェントが何も返してこないまま放置されるのを防ぐ保険。"""
-    await asyncio.sleep(job_timeout_sec())
+# 照会できない（瞬断・エージェント再起動でジョブ消失など）状態が何回続いたら失敗とみなすか
+_WATCHDOG_MAX_UNREACHABLE = 3
+
+
+def watchdog_interval_sec() -> int:
+    """エージェントへジョブ状況を照会する間隔。"""
+    try:
+        return max(0, int(_env("MINUTES_AGENT_WATCHDOG_INTERVAL_SEC", "300")))
+    except ValueError:
+        return 300
+
+
+async def _watchdog(
+    meeting_id: int,
+    audio_path: str,
+    api_key: Optional[str],
+    unreachable_strikes: int = 0,
+) -> None:
+    """エージェントが何も返してこないまま放置されるのを防ぐ保険。
+
+    一定間隔でエージェントにジョブ状況を照会する。
+    - 実行中（終端でないステージ）なら、そのまま見張り続ける。
+    - 終端（完了・失敗など）なのに結果が届いていなければ、折り返しの不通とみなして失敗処理へ回す。
+    - 照会できない状態が規定回数続いたときだけ失敗とみなす（一度の瞬断でジョブを殺さない）。
+    """
+    await asyncio.sleep(watchdog_interval_sec())
     row = _load(meeting_id)
     if not row or row["status"] != "processing" or row["analysis_backend"] != "agent":
         return
 
-    # まだ実行中かもしれないので、失敗と断じる前にエージェントへ問い合わせる。
-    # （まだ走っているジョブを勝手にローカル解析へ落とすと二重解析になる）
-    # エージェント側のステージ名は downloading/transcribing/extracting/queued 等と細かく、
-    # 網羅列挙すると取りこぼす（実際 "extracting" を見落としていた）。
-    # 「終端でなければ生存」と反転して判定する。
     job = await agent_job_status(meeting_id)
-    if job and str(job.get("status", "")).lower() not in _AGENT_TERMINAL_STATUSES:
-        logger.warning(
-            f"minutes-agent: meeting {meeting_id} はTTL超過だがエージェント側でまだ実行中 "
-            f"(progress={job.get('progress')})。もう1周待ちます。"
-        )
-        asyncio.create_task(_watchdog(meeting_id, audio_path, api_key))
+    if job is None:
+        strikes = unreachable_strikes + 1
+        if strikes < _WATCHDOG_MAX_UNREACHABLE:
+            logger.warning(
+                f"minutes-agent: meeting {meeting_id} のジョブ状況を照会できません "
+                f"({strikes}/{_WATCHDOG_MAX_UNREACHABLE})。次回もう一度確認します。"
+            )
+            asyncio.create_task(_watchdog(meeting_id, audio_path, api_key, strikes))
+            return
+        reason_detail = f"{strikes}回続けてジョブ状況を照会できませんでした"
+    elif str(job.get("status", "")).lower() not in _AGENT_TERMINAL_STATUSES:
+        # エージェント側のステージ名は downloading/transcribing/extracting/queued 等と細かく、
+        # 網羅列挙すると取りこぼす（実際 "extracting" を見落としていた）。
+        # 「終端でなければ生存」と反転して判定する。
+        asyncio.create_task(_watchdog(meeting_id, audio_path, api_key, 0))
         return
+    else:
+        # 終端になった直後は、結果のコールバックがまだ届く途中かもしれない。少し待ってから見直す。
+        await asyncio.sleep(min(60, watchdog_interval_sec()))
+        row = _load(meeting_id)
+        if not row or row["status"] != "processing" or row["analysis_backend"] != "agent":
+            return
+        reason_detail = f"エージェント側は終了済みだが結果が届いていません (job={job})"
 
-    logger.warning(
-        f"minutes-agent: meeting {meeting_id} がタイムアウトしました "
-        f"（{job_timeout_sec()}秒以内にコールバックが届きませんでした / job照会={job}）"
-    )
+    logger.warning(f"minutes-agent: meeting {meeting_id} がタイムアウトしました（{reason_detail}）")
     await _handle_failure(meeting_id, audio_path, api_key, "タイムアウト")
 
 

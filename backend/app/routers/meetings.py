@@ -368,9 +368,10 @@ def get_active_meetings_status(
             "analysis_backend": m.analysis_backend,
             "idle_seconds": idle_seconds,
             "chunk_count": chunk_count,
-            "can_finalize": (
+            # 録音元のブラウザが通信していない＝今この瞬間は録音されていない
+            "interrupted": (
                 m.status == "recording"
-                and (idle_seconds is None or idle_seconds >= recording_recovery.MANUAL_FINALIZE_IDLE_SEC)
+                and (idle_seconds is None or idle_seconds >= recording_recovery.INTERRUPTED_IDLE_SEC)
             ),
         })
 
@@ -592,9 +593,25 @@ async def minutes_agent_callback(
 
 # --- 録音・自動作成機能用 API エンドポイント ---
 
+def _queue_finalize(db: Session, db_meeting: models.Meeting, background_tasks: BackgroundTasks) -> bool:
+    """受信済みチャンクでの結合・解析を予約する。他の処理が先に確定していれば False。"""
+    meeting_id, meeting_uuid = db_meeting.id, db_meeting.uuid
+    if not recording_recovery.claim_for_processing(db, meeting_id, ["recording", "failed", "completed"]):
+        return False
+    background_tasks.add_task(
+        process_concat_and_analyze,
+        meeting_id=meeting_id,
+        temp_dir_path=str(recording_recovery.chunk_dir(meeting_uuid)),
+        total_chunks=recording_recovery.next_chunk_index(meeting_uuid),
+        force=True
+    )
+    return True
+
+
 @router.post("/record/start")
 async def start_recording(
     project_id: int,
+    background_tasks: BackgroundTasks,
     title: str = Form("新規録音会議"),
     date: Optional[str] = Form(None),
     attendees: Optional[str] = Form(None),
@@ -603,15 +620,24 @@ async def start_recording(
 ):
     """録音セッションの開始（会議レコードの作成）"""
     # 同一プロジェクトで現在録音中の会議がないか重複チェック
-    existing_recording = db.query(models.Meeting).filter(
+    existing_recordings = db.query(models.Meeting).filter(
         models.Meeting.project_id == project_id,
         models.Meeting.status == "recording"
-    ).first()
-    if existing_recording:
+    ).all()
+    activities = [(m, *recording_recovery.recording_activity(m)) for m in existing_recordings]
+    if any(idle < recording_recovery.INTERRUPTED_IDLE_SEC for _, idle, _ in activities):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="このプロジェクトではすでに録音中の会議が存在します。"
         )
+    # 途切れたまま残っている録音は、録り直しの妨げにならないようここまでの音声で確定する
+    for interrupted, _, chunk_count in activities:
+        if chunk_count == 0:
+            interrupted.status = "failed"
+            db.commit()
+        else:
+            recording_recovery.mark_retained(interrupted.uuid)
+            _queue_finalize(db, interrupted, background_tasks)
 
     from ..timezone import now_jst_naive
     meeting_date = None
@@ -691,6 +717,27 @@ def recording_heartbeat(
     return {"status": db_meeting.status}
 
 
+@root_router.post("/{meeting_id}/record/resume")
+def resume_recording(
+    meeting_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """途切れた録音の続きを、同じ会議として録音する。
+
+    録音元と同じブラウザ専用。未送信チャンクを送り終えてから呼ぶこと
+    （番号はサーバーにあるチャンクの続きから振るため、後から送ると上書きし合う）。
+    """
+    db_meeting = db.query(models.Meeting).filter(models.Meeting.id == meeting_id).first()
+    if not db_meeting:
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+    if db_meeting.status != "recording" or not db_meeting.uuid:
+        raise HTTPException(status_code=409, detail="この録音はすでに確定されています。新しい録音として開始してください。")
+
+    recording_recovery.touch_heartbeat(db_meeting.uuid)
+    return {"meeting_id": db_meeting.id, "next_chunk_index": recording_recovery.next_chunk_index(db_meeting.uuid)}
+
+
 @root_router.post("/{meeting_id}/record/finalize")
 def finalize_recording(
     meeting_id: int,
@@ -718,7 +765,7 @@ def finalize_recording(
         return {"status": "already_finalized", "message": "この録音はすでに確定済みです。"}
 
     idle, chunk_count = recording_recovery.recording_activity(db_meeting)
-    if db_meeting.status == "recording" and not force and idle < recording_recovery.MANUAL_FINALIZE_IDLE_SEC:
+    if db_meeting.status == "recording" and not force and idle < recording_recovery.INTERRUPTED_IDLE_SEC:
         raise HTTPException(
             status_code=409,
             detail="録音元のブラウザがまだ通信中です。録音している端末で停止してください。"
@@ -734,20 +781,10 @@ def finalize_recording(
         db_meeting.attendees = [{"name": n} for n in attendee_names]
         db.commit()
 
-    temp_dir = recording_recovery.chunk_dir(meeting_uuid)
     if not force or recording_recovery.is_retained(meeting_uuid):
         recording_recovery.mark_retained(meeting_uuid)
-    if not recording_recovery.claim_for_processing(db, meeting_id, ["recording", "failed", "completed"]):
+    if not _queue_finalize(db, db_meeting, background_tasks):
         raise HTTPException(status_code=409, detail="この録音は現在処理中です。完了してからもう一度お試しください。")
-
-    last_chunk = recording_recovery.list_chunks(temp_dir)[-1]
-    background_tasks.add_task(
-        process_concat_and_analyze,
-        meeting_id=meeting_id,
-        temp_dir_path=str(temp_dir),
-        total_chunks=recording_recovery.chunk_index(last_chunk) + 1,
-        force=True
-    )
     return {"status": "processing", "chunk_count": chunk_count, "message": "録音を確定し、議事録の作成を開始しました。"}
 
 

@@ -86,9 +86,13 @@ api.interceptors.response.use(
       const requestUrl = error.config?.url ?? '';
       const isChatAction = String(requestUrl).includes('chat/actions/task');
       if (error.response.status === 401 && !isChatAction) {
-        localStorage.removeItem('token');
-        if (globalAuthErrorCallback) {
-          globalAuthErrorCallback();
+        // 古いトークンでの失敗が遅れて届いても、別タブで再ログインした新しいトークンは消さない
+        const current = localStorage.getItem('token');
+        if (!current || error.config?.headers?.Authorization === `Bearer ${current}`) {
+          localStorage.removeItem('token');
+          if (globalAuthErrorCallback) {
+            globalAuthErrorCallback();
+          }
         }
       }
     }

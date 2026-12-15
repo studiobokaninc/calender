@@ -29,15 +29,16 @@ HEARTBEAT_NAME = "heartbeat"
 # 後から戻ってきたブラウザの未送信チャンクを受け付けて再結合できるようにする。
 MARKER_NAME = "finalized_without_browser"
 
-# 画面から手動で確定できるようになるまでの無通信時間
-MANUAL_FINALIZE_IDLE_SEC = 5 * 60
+# この秒数だけ無通信なら「録音が途切れた」とみなす（画面で警告し、確定や録り直しを許可する）。
+# ハートビートは15秒間隔だが、最小化中のブラウザはタイマーを1分間隔まで間引くため余裕を持たせる。
+INTERRUPTED_IDLE_SEC = 2 * 60
 WATCH_INTERVAL_SEC = 5 * 60
 
 
 def auto_finalize_idle_sec() -> int:
     """この秒数だけ無通信なら自動確定する（既定2時間）。"""
     try:
-        return max(MANUAL_FINALIZE_IDLE_SEC, int(os.getenv("RECORDING_AUTO_FINALIZE_IDLE_SEC", "7200")))
+        return max(INTERRUPTED_IDLE_SEC, int(os.getenv("RECORDING_AUTO_FINALIZE_IDLE_SEC", "7200")))
     except ValueError:
         return 7200
 
@@ -101,6 +102,11 @@ def recording_activity(meeting: models.Meeting) -> Tuple[float, int]:
     return max(0.0, idle), len(chunks)
 
 
+def next_chunk_index(meeting_uuid: str) -> int:
+    chunks = list_chunks(chunk_dir(meeting_uuid))
+    return chunk_index(chunks[-1]) + 1 if chunks else 0
+
+
 def claim_for_processing(db, meeting_id: int, from_statuses: List[str]) -> bool:
     """status を processing に変更する。同時実行時に成功するのは1つだけ。"""
     updated = (
@@ -153,7 +159,7 @@ async def finalize_abandoned_recordings() -> List[int]:
                 continue
             mark_retained(meeting_uuid)
             if claim_for_processing(db, meeting_id, ["recording"]):
-                total = chunk_index(list_chunks(chunk_dir(meeting_uuid))[-1]) + 1
+                total = next_chunk_index(meeting_uuid)
                 jobs.append((meeting_id, meeting_uuid, total))
                 logger.warning(
                     f"Recording {meeting_id} abandoned (idle {idle / 3600:.1f}h, {count} chunks); finalizing automatically"

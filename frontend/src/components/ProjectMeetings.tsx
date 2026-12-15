@@ -23,7 +23,8 @@ import {
 } from '@mui/icons-material';
 import api from '../services/api';
 import { Meeting } from '../types';
-import MeetingRecorder, { AttendeesInput } from './MeetingRecorder';
+import { AttendeesInput } from './MeetingRecorder';
+import { openRecorderWindow, subscribeRecorderChanged } from '../utils/recorderWindow';
 
 interface ProjectMeetingsProps {
     projectId: number;
@@ -122,6 +123,15 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
     useEffect(() => {
         fetchMeetings();
     }, [projectId]);
+
+    // 録音ウィンドウでの録音開始・終了を反映する
+    useEffect(() => subscribeRecorderChanged(() => fetchMeetings(false)), [projectId]);
+
+    const handleOpenRecorder = () => {
+        if (!openRecorderWindow(projectId)) {
+            setSnackbar({ open: true, message: '録音ウィンドウを開けませんでした。ブラウザのポップアップブロックを解除してください。', severity: 'error' });
+        }
+    };
 
     // 生成中は5秒、それ以外で未完了のものがあれば10秒ごとにサイレント更新
     useEffect(() => {
@@ -385,7 +395,14 @@ const ProjectMeetings: React.FC<ProjectMeetingsProps> = ({ projectId }) => {
                 </Box>
             </Box>
 
-            <MeetingRecorder projectId={projectId} onRecordingComplete={() => fetchMeetings(true)} />
+            <Box sx={{ mb: 3 }}>
+                <Button variant="contained" color="error" startIcon={<MicIcon />} onClick={handleOpenRecorder} sx={{ borderRadius: 2, px: 3, fontWeight: 600 }}>
+                    録音ウィンドウを開く
+                </Button>
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+                    録音は別ウィンドウで行います。このページを閉じたり移動したりしても、録音は続きます。
+                </Typography>
+            </Box>
 
             {loading ? (
                 <Box sx={{ display: 'flex', justifyContent: 'center', p: 3 }}>

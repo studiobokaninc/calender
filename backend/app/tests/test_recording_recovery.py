@@ -174,9 +174,33 @@ def test_late_chunk_from_returning_browser_is_merged(client, db, isolated, chunk
 def test_active_status_reports_idle_recording(client, db, isolated, chunk_bytes):
     m = _recording(db, {0: chunk_bytes, 1: chunk_bytes}, idle=HOUR)
     item = client.get("/api/meetings/active-status").json()["meetings"][0]
-    assert (item["id"], item["chunk_count"], item["can_finalize"]) == (m.id, 2, True)
+    assert (item["id"], item["chunk_count"], item["interrupted"]) == (m.id, 2, True)
     assert client.post(f"/api/meetings/{m.id}/record/heartbeat").json()["status"] == "recording"
-    assert client.get("/api/meetings/active-status").json()["meetings"][0]["can_finalize"] is False
+    assert client.get("/api/meetings/active-status").json()["meetings"][0]["interrupted"] is False
+
+
+def test_resume_continues_the_same_meeting(client, db, isolated, chunk_bytes):
+    m = _recording(db, {0: chunk_bytes, 1: chunk_bytes}, idle=10 * 60)
+    url = f"/api/meetings/{m.id}/record"
+    assert client.post(f"{url}/resume").json() == {"meeting_id": m.id, "next_chunk_index": 2}
+    client.post(f"{url}/chunk", data={"chunk_index": 2}, files={"file": ("c", chunk_bytes)})
+    client.post(f"{url}/complete", data={"total_chunks": 3, "force": "true"})
+    assert _duration(isolated[0]["path"]) == pytest.approx(6, abs=0.5)
+    assert client.post(f"{url}/resume").status_code == 409
+
+
+def test_start_is_blocked_only_by_a_live_recording(client, db, isolated, chunk_bytes):
+    live = _recording(db, {0: chunk_bytes}, idle=30)
+    url = f"/api/projects/{live.project_id}/meetings/record/start"
+    assert client.post(url, data={"title": "x"}).status_code == 409
+
+    stuck = _recording(db, {0: chunk_bytes}, idle=10 * 60)
+    res = client.post(f"/api/projects/{stuck.project_id}/meetings/record/start", data={"title": "続き"})
+    assert res.status_code == 200
+    # 途切れた方はここまでの音声で確定され、新しい録音が始まる
+    assert _status(db, stuck) == "completed"
+    assert [c["id"] for c in isolated] == [stuck.id]
+    assert db.get(models.Meeting, res.json()["meeting_id"]).status == "recording"
 
 
 def test_startup_cleanup_keeps_recordings_that_have_audio(client, db, isolated, chunk_bytes):

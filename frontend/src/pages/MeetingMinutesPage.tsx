@@ -36,11 +36,11 @@ const MeetingMinutesPage: React.FC = () => {
 
     const fetchActiveStatus = async () => {
         try {
-            const res = await api.get<{ meetings: Array<{ project_id: number; status: string }> }>('/meetings/active-status');
+            const res = await api.get<{ meetings: Array<{ project_id: number; status: string; interrupted: boolean }> }>('/meetings/active-status');
             const map: Record<number, { recording: boolean; processing: boolean }> = {};
             (res.data.meetings || []).forEach(m => {
                 if (!map[m.project_id]) map[m.project_id] = { recording: false, processing: false };
-                if (m.status === 'recording') map[m.project_id].recording = true;
+                if (m.status === 'recording' && !m.interrupted) map[m.project_id].recording = true;
                 if (m.status === 'processing') map[m.project_id].processing = true;
             });
             setActiveStatusMap(map);

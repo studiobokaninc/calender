@@ -15,9 +15,14 @@ import {
 } from '@mui/icons-material';
 import api from '../services/api';
 import { saveChunk, deleteChunk, getUnsentChunks, clearMeetingChunks } from '../utils/indexedDB';
+import { acquireRecorderLock, isRecorderLocked, notifyRecorderChanged } from '../utils/recorderWindow';
+import {
+  SILENCE_LIMIT_MS, SILENCE_GRACE_MS, LENGTH_LIMIT_MS, LENGTH_GRACE_MS, LENGTH_EXTENSION_MS, hasVoice, beep
+} from '../utils/recordingAutoStop';
 
 interface MeetingRecorderProps {
   projectId: number;
+  onRecordingStart?: () => void;
   onRecordingComplete: () => void;
 }
 
@@ -29,6 +34,30 @@ interface SavedRecording {
   startTime: number;
   attendees?: string[];
 }
+
+class RecorderBusyError extends Error {}
+
+const loadSavedRecording = (): SavedRecording | null => {
+  try {
+    return JSON.parse(localStorage.getItem('current_recording') || 'null');
+  } catch (e) {
+    console.error('Failed to parse saved recording:', e);
+    return null;
+  }
+};
+
+// この端末に残っている未送信チャンクを送る（失敗時は端末側のデータを消さずに例外を投げる）
+const sendUnsentChunks = async (meetingId: number) => {
+  for (const item of await getUnsentChunks(meetingId)) {
+    const formData = new FormData();
+    formData.append('file', item.blob, `chunk_${item.index}.webm`);
+    formData.append('chunk_index', item.index.toString());
+    await api.post(`/meetings/${meetingId}/record/chunk`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' }
+    });
+    await deleteChunk(meetingId, item.index);
+  }
+};
 
 // 参加者名の自由入力欄（開始・停止両ダイアログで共用。ProjectMeetingsからも再利用）
 export const AttendeesInput: React.FC<{ value: string[]; onChange: (v: string[]) => void }> = ({ value, onChange }) => (
@@ -56,7 +85,7 @@ export const AttendeesInput: React.FC<{ value: string[]; onChange: (v: string[])
   />
 );
 
-const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordingComplete }) => {
+const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordingStart, onRecordingComplete }) => {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -65,7 +94,15 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
   const [title, setTitle] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [uploadingStatus, setUploadingStatus] = useState<string>('');
-  const [chunkUploadFailures, setChunkUploadFailures] = useState(0);
+  // 再送を繰り返しているチャンク番号（送れたら消える）
+  const [failingChunks, setFailingChunks] = useState<number[]>([]);
+  const [authExpired, setAuthExpired] = useState(false);
+
+  // 停止し忘れ対策: 応答がなければ deadline に自動停止する
+  const [autoStopPrompt, setAutoStopPrompt] = useState<{ reason: 'silence' | 'length'; deadline: number } | null>(null);
+  const [autoStopNotice, setAutoStopNotice] = useState<string | null>(null);
+  const lastVoiceAtRef = useRef(0);
+  const lengthLimitAtRef = useRef(0);
 
   // 復旧ダイアログ用
   const [pendingRecording, setPendingRecording] = useState<SavedRecording | null>(null);
@@ -109,24 +146,25 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
   const currentChunkIndexRef = useRef<number>(0);
   const isStoppingRef = useRef<boolean>(false);
   const wakeLockRef = useRef<any>(null);
+  const releaseLockRef = useRef<(() => void) | null>(null);
+  const releaseRecorderLock = () => {
+    releaseLockRef.current?.();
+    releaseLockRef.current = null;
+  };
   
   const meetingIdRef = useRef<number | null>(null);
   const [activeMeetingId, setActiveMeetingId] = useState<number | null>(null);
 
-  // マウント時に未完了の録音がないかチェック
+  // マウント時に未完了の録音がないかチェック（別ウィンドウで録音中のものは「中断」ではないので除く）
   useEffect(() => {
-    const saved = localStorage.getItem('current_recording');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved) as SavedRecording;
-        if (parsed.projectId === projectId) {
-          setPendingRecording(parsed);
-        }
-      } catch (e) {
-        console.error('Failed to parse saved recording:', e);
-      }
-    }
-  }, [projectId]);
+    const saved = loadSavedRecording();
+    if (!saved) return;
+    let cancelled = false;
+    isRecorderLocked().then((locked) => {
+      if (!cancelled && !locked) setPendingRecording(saved);
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   // 録音タイマーの管理
   useEffect(() => {
@@ -150,17 +188,65 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     };
   }, [isRecording, isSaving]);
 
+  // 停止し忘れの監視。PCのスリープから復帰した直後に即停止しないよう、期限は確認を出した時点から数える。
+  useEffect(() => {
+    if (!isRecording || isSaving) return;
+    const id = setInterval(() => {
+      if (isStoppingRef.current) return;
+      const now = Date.now();
+      if (!autoStopPrompt) {
+        if (now >= lengthLimitAtRef.current) {
+          setAutoStopPrompt({ reason: 'length', deadline: now + LENGTH_GRACE_MS });
+          beep();
+        } else if (now - lastVoiceAtRef.current >= SILENCE_LIMIT_MS) {
+          setAutoStopPrompt({ reason: 'silence', deadline: now + SILENCE_GRACE_MS });
+          beep();
+        }
+      } else if (autoStopPrompt.reason === 'silence' && now - lastVoiceAtRef.current < SILENCE_LIMIT_MS) {
+        setAutoStopPrompt(null); // 声が戻った
+      } else if (now >= autoStopPrompt.deadline) {
+        const reason = autoStopPrompt.reason;
+        setAutoStopPrompt(null);
+        setAutoStopNotice(
+          reason === 'silence'
+            ? '長時間、声が入らなかったため、録音を自動で終了しました。'
+            : '録音が長時間続いたため、自動で終了しました。会議が続いている場合は、新しく録音を開始してください。'
+        );
+        setShowStopDialog(false);
+        stopRecording(sessionAttendeesRef.current);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isRecording, isSaving, autoStopPrompt]);
+
+  // 確認に応答があるまで、1分ごとに音で知らせる
+  useEffect(() => {
+    if (!autoStopPrompt) return;
+    const id = setInterval(beep, 60000);
+    return () => clearInterval(id);
+  }, [autoStopPrompt]);
+
+  const handleKeepRecording = () => {
+    const now = Date.now();
+    lastVoiceAtRef.current = now;
+    lengthLimitAtRef.current = Math.max(lengthLimitAtRef.current, now + LENGTH_EXTENSION_MS);
+    setAutoStopPrompt(null);
+  };
+
   // 録音中であることをサーバーへ定期通知する。途絶えるとサーバー側が録音を自動確定するため、
   // チャンクが発生しない一時停止中も送り続ける。
   useEffect(() => {
     if (!isRecording || !activeMeetingId) return;
     const sendHeartbeat = () => {
-      api.post(`/meetings/${activeMeetingId}/record/heartbeat`).catch((e) => {
-        console.warn('Recording heartbeat failed:', e);
-      });
+      api.post(`/meetings/${activeMeetingId}/record/heartbeat`)
+        .then(() => setAuthExpired(false))
+        .catch((e) => {
+          if (e?.response?.status === 401) setAuthExpired(true);
+          console.warn('Recording heartbeat failed:', e);
+        });
     };
     sendHeartbeat();
-    const id = setInterval(sendHeartbeat, 60000);
+    const id = setInterval(sendHeartbeat, 15000);
     return () => clearInterval(id);
   }, [isRecording, activeMeetingId]);
 
@@ -225,6 +311,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
         streamRef.current = null;
       }
       releaseWakeLock();
+      releaseRecorderLock();
       (window as any).__isMeetingRecordingActive = false;
     };
   }, []);
@@ -260,6 +347,81 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     setShowStartDialog(true);
   };
 
+  // マイク切断・デバイス異常などで録音が続けられなくなったときの後始末。
+  // 会議は「途切れた録音」として残し、同じ会議の続きを録音できるようにする。
+  const interruptRecording = (message: string) => {
+    if (isStoppingRef.current) return; // ユーザーが停止操作をした後は通常の完了処理に任せる
+    setError(message);
+    isStoppingRef.current = true;
+    if (chunkIntervalRef.current) { clearInterval(chunkIntervalRef.current); chunkIntervalRef.current = null; }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    streamRef.current?.getTracks().forEach(t => t.stop());
+    streamRef.current = null;
+    releaseWakeLock();
+    releaseRecorderLock();
+    setIsRecording(false);
+    setPendingRecording(loadSavedRecording());
+  };
+
+  // マイクを取得し、録音ウィンドウの占有ロックを取る
+  const openMicrophone = async () => {
+    const release = await acquireRecorderLock();
+    if (!release) throw new RecorderBusyError();
+    releaseLockRef.current = release;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    streamRef.current = stream;
+    // マイク切断（デバイス取り外し等）の検知。無音のまま録音が続くのを防ぐ。
+    stream.getAudioTracks().forEach(track => {
+      track.onended = () => interruptRecording('マイクの接続が切れたため、録音が止まりました。マイクを確認して「続きを録音」を押してください。');
+    });
+  };
+
+  // マイク取得後、指定のチャンク番号から録音を始める（新規・続きで共用）
+  const beginRecording = async (meetingId: number, firstChunkIndex: number) => {
+    meetingIdRef.current = meetingId;
+    setActiveMeetingId(meetingId);
+    setIsRecording(true);
+    setIsPaused(false);
+    setIsMuted(false);
+    setTimer(firstChunkIndex * 60);
+    setFailingChunks([]);
+    setAuthExpired(false);
+    currentChunkIndexRef.current = firstChunkIndex;
+    isStoppingRef.current = false;
+    lastVoiceAtRef.current = Date.now();
+    lengthLimitAtRef.current = Date.now() + LENGTH_LIMIT_MS;
+    setAutoStopPrompt(null);
+    setAutoStopNotice(null);
+    onRecordingStart?.();
+
+    await requestWakeLock();
+    startChunkRecording();
+    // 60秒ごとのチャンクローテーション
+    chunkIntervalRef.current = setInterval(() => {
+      rotateChunk();
+    }, 60000);
+
+    // カレンダー本体（ヘッダーインジケーター等）へ録音開始を通知
+    notifyRecorderChanged();
+  };
+
+  const abortStart = (err: any, fallbackMessage: string) => {
+    console.error('Failed to start recording:', err);
+    streamRef.current?.getTracks().forEach(t => t.stop());
+    streamRef.current = null;
+    releaseRecorderLock();
+    const detail = err?.response?.data?.detail;
+    if (err instanceof RecorderBusyError) {
+      setError('このブラウザの別のウィンドウで録音中です。そちらのウィンドウで停止してください。');
+    } else if (typeof detail === 'string') {
+      setError(detail);
+    } else {
+      setError(fallbackMessage);
+    }
+  };
+
   // ダイアログ確定後の実際の録音開始処理
   const handleConfirmStart = async () => {
     setShowStartDialog(false);
@@ -269,45 +431,16 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     sessionAttendeesRef.current = attendeeNames;
 
     try {
-      // 1. マイクアクセスの取得
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
+      await openMicrophone();
 
-      // マイク切断（デバイス取り外し等）の検知。無音のまま録音が続くのを防ぐ。
-      stream.getAudioTracks().forEach(track => {
-        track.onended = () => {
-          console.warn('Audio track ended unexpectedly (device disconnected?).');
-          setError('マイクデバイスの接続が切れました。録音を停止し、マイクを確認して再度開始してください。');
-          isStoppingRef.current = true;
-          if (chunkIntervalRef.current) { clearInterval(chunkIntervalRef.current); chunkIntervalRef.current = null; }
-          if (timerIntervalRef.current) { clearInterval(timerIntervalRef.current); timerIntervalRef.current = null; }
-          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-            mediaRecorderRef.current.stop();
-          }
-          setIsRecording(false);
-        };
-      });
-
-      // 2. サーバー側で録音セッションを開始
       const formData = new FormData();
       formData.append('title', finalTitle);
       formData.append('date', new Date().toISOString());
       formData.append('attendees', JSON.stringify(attendeeNames));
-
       const res = await api.post(`/projects/${projectId}/meetings/record/start`, formData);
       const { meeting_id, meeting_uuid } = res.data;
 
-      meetingIdRef.current = meeting_id;
-      setActiveMeetingId(meeting_id);
-      setIsRecording(true);
-      setIsPaused(false);
-      setIsMuted(false);
-      setTimer(0);
-      setChunkUploadFailures(0);
-      currentChunkIndexRef.current = 0;
-      isStoppingRef.current = false;
-
-      // 3. ローカルストレージへの保存（復旧用）
+      // ローカルストレージへの保存（復旧用）
       localStorage.setItem('current_recording', JSON.stringify({
         meetingId: meeting_id,
         meetingUuid: meeting_uuid,
@@ -316,32 +449,30 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
         startTime: Date.now(),
         attendees: attendeeNames
       }));
+      await beginRecording(meeting_id, 0);
+    } catch (err) {
+      abortStart(err, 'マイクの使用許可がないか、録音セッションの開始に失敗しました。');
+    }
+  };
 
-      // 4. Wake Lock 取得
-      await requestWakeLock();
-
-      // 5. チャンク録音の開始
-      startChunkRecording();
-
-      // 6. 60秒ごとのチャンクローテーションタイマー設定
-      chunkIntervalRef.current = setInterval(() => {
-        rotateChunk();
-      }, 60000);
-
-      // 他コンポーネント（ヘッダーインジケーター等）へ録音開始を通知
-      window.dispatchEvent(new CustomEvent('meetingStatusChanged'));
-
-    } catch (err: any) {
-      console.error('Failed to start recording:', err);
-      if (err.response?.status === 409) {
-        setError('現在このプロジェクトで別の会議が録音中です。録音元のブラウザが閉じられている場合は、画面上部の「録音中」表示から録音を確定できます。');
-      } else {
-        setError('マイクの使用許可がないか、録音セッションの開始に失敗しました。');
-      }
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach(t => t.stop());
-        streamRef.current = null;
-      }
+  // 途切れた録音の続きを、同じ会議として録音する
+  const handleResume = async () => {
+    if (!pendingRecording) return;
+    setIsRecovering(true);
+    setError(null);
+    try {
+      await openMicrophone();
+      // 番号が衝突しないよう、端末に残っているチャンクを先に送ってから続きの番号をもらう
+      await sendUnsentChunks(pendingRecording.meetingId);
+      const res = await api.post(`/meetings/${pendingRecording.meetingId}/record/resume`);
+      setTitle(pendingRecording.title);
+      sessionAttendeesRef.current = pendingRecording.attendees || [];
+      setPendingRecording(null);
+      await beginRecording(pendingRecording.meetingId, res.data.next_chunk_index);
+    } catch (err) {
+      abortStart(err, '録音を再開できませんでした。マイクの許可とサーバーへの接続を確認してください。');
+    } finally {
+      setIsRecovering(false);
     }
   };
 
@@ -386,6 +517,8 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
           startChunkRecording();
         }
 
+        hasVoice(blob).then((voiced) => { if (voiced) lastVoiceAtRef.current = Date.now(); });
+
         // IndexedDBにバックアップ保存 (送信が完了するまで保持)
         await saveChunk(currentMeetingId, chunkIndex, blob);
 
@@ -397,13 +530,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
       // 何も知らせないと「録音中」表示のまま実際は何も録れていない状態になる。
       recorder.onerror = (event: any) => {
         console.error('MediaRecorder error:', event?.error || event);
-        setError(`録音デバイスでエラーが発生しました（${event?.error?.name || 'unknown'}）。録音を停止しました。再度開始してください。`);
-        isStoppingRef.current = true;
-        if (chunkIntervalRef.current) { clearInterval(chunkIntervalRef.current); chunkIntervalRef.current = null; }
-        if (timerIntervalRef.current) { clearInterval(timerIntervalRef.current); timerIntervalRef.current = null; }
-        streamRef.current?.getTracks().forEach(t => t.stop());
-        streamRef.current = null;
-        setIsRecording(false);
+        interruptRecording(`録音デバイスでエラーが発生し、録音が止まりました（${event?.error?.name || 'unknown'}）。「続きを録音」を押してください。`);
       };
 
       // 録音開始
@@ -436,28 +563,23 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
       // 送信成功したためIndexedDBから削除
       await deleteChunk(mId, index);
       setUploadingStatus('');
+      setFailingChunks(prev => prev.filter(i => i !== index));
+      setAuthExpired(false);
     } catch (err: any) {
       console.warn(`Chunk ${index} upload failed (attempt ${attempt}):`, err);
-      // 認証切れ(401)はリトライしても回復しないため即座に打ち切り、ユーザーに明示する。
-      // チャンクはIndexedDBに残っているため、再ログイン後に「未送信の録音データ」から復旧可能。
-      if (err?.response?.status === 401) {
-        setError('認証の有効期限が切れました。録音データは端末に保存されています。録音を停止し、再ログイン後に「未送信の録音データ」から復旧してください。');
+      const st = err?.response?.status;
+      if (st === 400 || st === 404) {
+        // 会議が削除・確定済みなど、再送しても受け付けられない
+        setError(`音声をサーバーに保存できません（${err.response?.data?.detail || st}）。録音データはこのブラウザに残っています。`);
         return;
       }
-      // ネットワーク切断などの場合はリトライ（最大10回、指数バックオフ・上限30秒）
-      // 注意: ここで isRecording を見てはいけない。録音開始時のクロージャの値(false)のままで、
-      // 一度もリトライされなくなる。
-      if (attempt <= 10) {
-        const delay = Math.min(5000 * attempt, 30000);
-        setTimeout(() => {
-          uploadChunk(mId, index, blob, attempt + 1);
-        }, delay);
-      } else {
-        // リトライを使い切った。チャンクはIndexedDBに残っているので消失はしないが、
-        // 従来はここで無言で諦めていたため画面上に見える形で知らせる。
-        setChunkUploadFailures(prev => prev + 1);
-        setError('一部の音声チャンクの送信に失敗しました（自動再試行を終了）。録音データは端末に保存されています。録音停止後、「未送信の録音データ」から再送信してください。');
-      }
+      // 通信断・サーバー再起動・ログイン切れは、いずれ回復するので送れるまで続ける。
+      // ログイン切れは、別タブで再ログインされれば次の試行から新しいトークンが使われる。
+      if (st === 401) setAuthExpired(true);
+      if (attempt >= 3) setFailingChunks(prev => (prev.includes(index) ? prev : [...prev, index]));
+      setTimeout(() => {
+        uploadChunk(mId, index, blob, attempt + 1);
+      }, Math.min(5000 * attempt, 30000));
     }
   };
 
@@ -505,9 +627,14 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
   // ダイアログ確定後の実際の停止処理
   const handleConfirmStop = async () => {
     setShowStopDialog(false);
+    await stopRecording(stopAttendees.map(a => a.trim()).filter(Boolean));
+  };
+
+  // 録音を停止し、全チャンクの送信を待って議事録作成を始める（手動停止・自動停止で共用）
+  const stopRecording = async (attendeeNames: string[]) => {
     if (!mediaRecorderRef.current || !meetingIdRef.current) return;
-    const attendeeNames = stopAttendees.map(a => a.trim()).filter(Boolean);
     sessionAttendeesRef.current = attendeeNames;
+    setAutoStopPrompt(null);
 
     setIsSaving(true);
     isStoppingRef.current = true;
@@ -549,7 +676,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
             clearInterval(checkAndComplete);
             setIsSaving(false);
             setUploadingStatus('');
-            setError(`一部の音声データ（${unsent.length}件）を送信できませんでした。ネットワーク状況を確認し、画面を再読み込みして「未送信の録音データ」から復旧してください。`);
+            setError(`一部の音声データ（${unsent.length}件）を送信できませんでした。このウィンドウを閉じずにネットワークとログイン状態を確認し、もう一度「録音を終了して保存」を押してください。`);
             return;
           }
           setUploadingStatus(`残りの音声データを送信中... (残り: ${unsent.length}件)`);
@@ -573,21 +700,23 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
           setIsRecording(false);
           setIsSaving(false);
           setUploadingStatus('');
-          window.dispatchEvent(new CustomEvent('meetingStatusChanged'));
+          releaseRecorderLock();
           onRecordingComplete();
         } catch (err: any) {
           // 完了APIが失敗（401=認証切れ等）。UIを必ず復帰させ、原因を明示する。
           // 録音データ(IndexedDB / current_recording)は消さず、再ログイン後に「復旧」できるようにする。
           console.error('record/complete failed:', err);
           releaseWakeLock();
+          releaseRecorderLock();
+          setPendingRecording(loadSavedRecording());
           setIsRecording(false);
           setIsSaving(false);
           setUploadingStatus('');
           const st = err?.response?.status;
           setError(
             st === 401
-              ? '録音の完了処理に失敗しました（ログインの有効期限が切れている可能性）。一度再ログインし、下に表示される「未送信の録音データ」から復旧してください。録音データは保存されています。'
-              : '録音の完了処理に失敗しました。録音データは保存されているので、画面を再読み込みし「未送信の録音データ」から復旧してください。'
+              ? '録音の完了処理に失敗しました（ログインの有効期限が切れている可能性）。別のタブで再ログインしてから、下の「ここまでで議事録作成」を押してください。録音データは保存されています。'
+              : '録音の完了処理に失敗しました。録音データは保存されているので、下の「ここまでで議事録作成」を押してください。'
           );
         }
       } catch (e) {
@@ -607,17 +736,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
     const attendeeNames = pendingRecording.attendees || [];
 
     try {
-      // 端末に残っている未送信チャンクを先に送る（失敗時は端末側のデータを消さずに中断する）
-      const unsent = await getUnsentChunks(mId);
-      for (const item of unsent) {
-        const formData = new FormData();
-        formData.append('file', item.blob, `chunk_${item.index}.webm`);
-        formData.append('chunk_index', item.index.toString());
-        await api.post(`/meetings/${mId}/record/chunk`, formData, {
-          headers: { 'Content-Type': 'multipart/form-data' }
-        });
-        await deleteChunk(mId, item.index);
-      }
+      await sendUnsentChunks(mId);
 
       const finalizeData = new FormData();
       finalizeData.append('force', 'true');
@@ -628,12 +747,11 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
         // チャンクが無くても結合済み音声が残っていれば再解析できる
         const reanalyzeData = new FormData();
         reanalyzeData.append('attendees', JSON.stringify(attendeeNames));
-        await api.post(`/projects/${projectId}/meetings/${mId}/reanalyze`, reanalyzeData);
+        await api.post(`/projects/${pendingRecording.projectId}/meetings/${mId}/reanalyze`, reanalyzeData);
       }
 
       localStorage.removeItem('current_recording');
       setPendingRecording(null);
-      window.dispatchEvent(new CustomEvent('meetingStatusChanged'));
       onRecordingComplete();
       alert(
         res.data.status === 'already_finalized'
@@ -659,7 +777,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
         // 単体取得は /api 付きのルートしか無く、プロキシが先頭の /api を1つ外すため重ねて指定する
         const { data } = await api.get(`/api/meetings/${mId}`);
         if (data.status === 'recording' || data.status === 'failed') {
-          await api.delete(`/projects/${projectId}/meetings/${mId}`);
+          await api.delete(`/projects/${pendingRecording.projectId}/meetings/${mId}`);
         }
       } catch (e) {
         console.warn('Failed to delete pending meeting on server:', e);
@@ -689,6 +807,29 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
           {error}
         </Alert>
       )}
+
+      {autoStopNotice && (
+        <Alert severity="info" sx={{ mb: 2 }} onClose={() => setAutoStopNotice(null)}>
+          {autoStopNotice}
+        </Alert>
+      )}
+
+      {/* 停止し忘れの確認。誤って閉じて見落とさないよう、ボタン以外では閉じない */}
+      <Dialog open={!!autoStopPrompt} maxWidth="sm" fullWidth>
+        <DialogTitle>会議は終わりましたか？</DialogTitle>
+        <DialogContent dividers>
+          <Typography variant="body1">
+            {autoStopPrompt?.reason === 'silence' ? '30分以上、声が入っていません。' : '録音が長時間続いています。'}
+            応答がない場合は、
+            <b>{autoStopPrompt && new Date(autoStopPrompt.deadline).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}</b>
+            に録音を終了し、議事録を作成します。ここまでの録音は保存されます。
+          </Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => { setAutoStopPrompt(null); stopRecording(sessionAttendeesRef.current); }}>終了して議事録を作成</Button>
+          <Button variant="contained" color="error" onClick={handleKeepRecording}>録音を続ける</Button>
+        </DialogActions>
+      </Dialog>
 
       {/* 非セキュア接続でマイクが使えない場合の案内バナー */}
       {micUnavailable && !isRecording && (
@@ -793,13 +934,23 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
             <WarningIcon color="warning" />
             <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
-              未送信の録音データが残っています
+              途切れた録音があります
             </Typography>
           </Box>
           <Typography variant="body2" sx={{ mb: 2 }}>
-            前回の録音（タイトル: 「{pendingRecording.title}」）が中断された可能性があります。データを復旧して議事録作成を開始しますか？
+            「{pendingRecording.title}」（{new Date(pendingRecording.startTime).toLocaleString('ja-JP')} 開始）の録音が途中で止まっています。会議が続いている場合は「続きを録音」を押してください。1つの議事録にまとまります。
           </Typography>
-          <Box sx={{ display: 'flex', gap: 1.5 }}>
+          <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
+            <Button
+              variant="contained"
+              color="error"
+              size="small"
+              onClick={handleResume}
+              disabled={isRecovering || micUnavailable}
+              startIcon={<MicIcon />}
+            >
+              続きを録音
+            </Button>
             <Button
               variant="contained"
               color="warning"
@@ -808,7 +959,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
               disabled={isRecovering}
               startIcon={isRecovering ? <CircularProgress size={16} color="inherit" /> : null}
             >
-              復旧して議事録作成
+              ここまでで議事録作成
             </Button>
             <Button
               variant="outlined"
@@ -843,7 +994,7 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
             }
           }}
         >
-          ブラウザ録音を開始
+          録音を開始
         </Button>
       ) : (
         <Paper
@@ -933,10 +1084,18 @@ const MeetingRecorder: React.FC<MeetingRecorderProps> = ({ projectId, onRecordin
             </Box>
           </Box>
 
-          {/* チャンク送信の再試行が尽きた場合の持続的な警告 */}
-          {chunkUploadFailures > 0 && (
+          {authExpired && (
+            <Alert
+              severity="error"
+              sx={{ mt: 2 }}
+              action={<Button color="inherit" size="small" href="/login" target="_blank">ログイン画面を開く</Button>}
+            >
+              ログインの期限が切れました。<b>録音は続いています。このウィンドウは閉じず、</b>別のタブでログインし直してください。未送信の音声は自動で送信されます。
+            </Alert>
+          )}
+          {failingChunks.length > 0 && !authExpired && (
             <Alert severity="warning" sx={{ mt: 2 }}>
-              {chunkUploadFailures}個の音声チャンクの送信に失敗しました。録音は続行していますが、録音停止後に「未送信の録音データ」からの再送信が必要になる場合があります。
+              サーバーに音声を送信できていません（{failingChunks.length}件）。録音は続いていて、つながり次第自動で送信します。このウィンドウを閉じないでください。
             </Alert>
           )}
 

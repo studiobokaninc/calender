@@ -30,6 +30,7 @@ import BlockIcon from '@mui/icons-material/Block';
 import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import CloseIcon from '@mui/icons-material/Close';
 import api from '../services/api';
+import { openRecorderWindow, subscribeRecorderChanged } from '../utils/recorderWindow';
 
 export interface ActiveMeetingItem {
   id: number;
@@ -47,8 +48,8 @@ export interface ActiveMeetingItem {
   idle_seconds: number | null;
   /** 録音中のみ: サーバーに届いた音声チャンク数（1個≒1分） */
   chunk_count: number | null;
-  /** 録音元ブラウザの通信が途絶え、ここから録音を確定できる */
-  can_finalize: boolean;
+  /** 録音元ブラウザの通信が途絶えている（今この瞬間は録音されていない） */
+  interrupted: boolean;
 }
 
 export interface ActiveStatusResponse {
@@ -112,8 +113,10 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
 
     window.addEventListener('meetingStatusChanged', handleStatusChanged);
     window.addEventListener('focus', handleFocus);
+    const unsubscribe = subscribeRecorderChanged(handleStatusChanged);
 
     return () => {
+      unsubscribe();
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
       window.removeEventListener('meetingStatusChanged', handleStatusChanged);
       window.removeEventListener('focus', handleFocus);
@@ -142,6 +145,21 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
   const hasTasks = !!data?.has_active_tasks;
   const recordingCount = data?.recording_count ?? 0;
   const processingCount = data?.processing_count ?? 0;
+  const interruptedMeetings = (data?.meetings ?? []).filter((m) => m.interrupted);
+  const hasInterrupted = interruptedMeetings.length > 0;
+
+  // 別のタブを見ていても気づけるよう、タブのタイトルを点滅させる（バナー担当の1か所だけで行う）
+  useEffect(() => {
+    if (variant === 'chip' || !hasInterrupted) return;
+    const original = document.title;
+    const id = setInterval(() => {
+      document.title = document.title === original ? '⚠️ 録音が止まっています' : original;
+    }, 1000);
+    return () => {
+      clearInterval(id);
+      document.title = original;
+    };
+  }, [hasInterrupted, variant]);
 
   // 経過時間の表記計算
   const formatTimeAgo = (isoString: string | null) => {
@@ -163,7 +181,59 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
   const firstMeeting = data?.meetings && data.meetings.length > 0 ? data.meetings[0] : null;
 
   // --- 1. グローバル警告バナー（画面最上部に常駐するストリップ） ---
+  // 録音が途切れているときの警告。気づかないまま会議が進むのを防ぐため、閉じるボタンは付けない。
+  const renderInterruptedBanner = () => (
+    <Alert
+      severity="error"
+      variant="filled"
+      sx={{
+        mb: 1.5,
+        flexShrink: 0,
+        animation: 'interruptedBlink 1.2s infinite',
+        '@keyframes interruptedBlink': { '50%': { backgroundColor: '#7f0000' } },
+        '& .MuiAlert-message': { width: '100%' },
+      }}
+    >
+      <Typography sx={{ fontWeight: 900, fontSize: { xs: '1.2rem', sm: '1.6rem' } }}>
+        録音が止まっています
+      </Typography>
+      {interruptedMeetings.map((m) => (
+        <Box key={m.id} sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1, mt: 1 }}>
+          <Typography sx={{ flex: 1, minWidth: 240 }}>
+            <strong>[{m.project_name}] {m.title}</strong>
+            {m.idle_seconds != null && `：${Math.floor(m.idle_seconds / 60)}分前から録音されていません`}
+            （保存済み 約{m.chunk_count ?? 0}分）
+          </Typography>
+          <Button
+            variant="contained"
+            size="small"
+            color="inherit"
+            sx={{ color: '#b71c1c', fontWeight: 800 }}
+            onClick={() => {
+              if (!openRecorderWindow(m.project_id)) {
+                setFinalizeMessage({ severity: 'error', text: '録音ウィンドウを開けませんでした。ブラウザのポップアップブロックを解除してください。' });
+                setOpenDialog(true);
+              }
+            }}
+          >
+            会議が続いている：録音を再開
+          </Button>
+          <Button
+            variant="outlined"
+            size="small"
+            color="inherit"
+            disabled={finalizingId !== null}
+            onClick={() => { setOpenDialog(true); handleFinalize(m.id); }}
+          >
+            会議は終わった：議事録を作成
+          </Button>
+        </Box>
+      ))}
+    </Alert>
+  );
+
   const renderBanner = () => {
+    if (hasInterrupted) return renderInterruptedBanner();
     if (!hasTasks || bannerDismissed) return null;
 
     const bgGradient =
@@ -312,7 +382,9 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
   // --- 2. AppBar内のリッチステータスチップ ---
   const renderChip = () => {
     let chipLabel = '';
-    if (hasTasks) {
+    if (hasInterrupted) {
+      chipLabel = `録音停止 ${interruptedMeetings.length}件`;
+    } else if (hasTasks) {
       if (recordingCount > 0 && processingCount > 0) {
         chipLabel = `録音 ${recordingCount}件 / 生成 ${processingCount}件`;
       } else if (recordingCount > 0) {
@@ -686,7 +758,7 @@ export const MeetingServerStatusIndicator: React.FC<IndicatorProps> = ({ variant
                           {item.idle_seconds != null && ` / 最終通信: ${Math.floor(item.idle_seconds / 60)}分前`}
                         </Typography>
                       )}
-                      {item.can_finalize && (
+                      {item.interrupted && (
                         <Alert
                           severity="warning"
                           sx={{ mt: 1 }}

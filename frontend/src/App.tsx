@@ -1,5 +1,5 @@
 import React, { useEffect, Suspense, lazy } from 'react';
-import { Routes, Route, Navigate, Outlet } from 'react-router-dom';
+import { Routes, Route, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { Box, CssBaseline, CircularProgress } from '@mui/material';
 import { useAuth } from './contexts/AuthContext'; // Import useAuth
 import { PageStateProvider } from './contexts/PageStateContext'; // Import PageStateProvider
@@ -24,6 +24,7 @@ import AdminRoute from './components/AdminRoute';
 import MockDataConsole from './components/MockDataConsole';
 import UserActivityPage from './pages/UserActivityPage';
 import MeetingMinutesPage from './pages/MeetingMinutesPage';
+import RecorderPage from './pages/RecorderPage';
 import ProductionTrackerPage from './pages/ProductionTrackerPage';
 import ScoreDataAdminPage from './pages/ScoreDataAdminPage';
 import GoogleAdminSettingsPage from './pages/GoogleAdminSettingsPage';
@@ -56,6 +57,7 @@ const DefaultRedirect: React.FC = () => {
 
 const App: React.FC = () => {
   const { isAuthenticated, isLoading } = useAuth();
+  const { pathname } = useLocation();
 
   useEffect(() => { initOpLogListeners(); }, []);
 
@@ -63,6 +65,16 @@ const App: React.FC = () => {
     return (
       <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
         <CircularProgress />
+      </Box>
+    );
+  }
+
+  // 録音専用ウィンドウ: 画面遷移や自動ログアウトの影響を受けないよう Layout の外で表示する
+  if (pathname === '/recorder') {
+    return (
+      <Box sx={{ display: 'flex', height: '100vh', width: '100%' }}>
+        <CssBaseline />
+        <AdminRoute><RecorderPage /></AdminRoute>
       </Box>
     );
   }

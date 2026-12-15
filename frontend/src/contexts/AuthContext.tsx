@@ -106,6 +106,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
 
   useEffect(() => {
     setAuthErrorCallback(() => {
+      // 録音中にログイン画面へ移動すると録音が止まってしまう。録音ウィンドウ側で再ログインを促す。
+      if ((window as any).__isMeetingRecordingActive) {
+        console.warn("Auth error (401) while recording. Staying on this page.");
+        return;
+      }
       console.warn("Auth error (401) detected by API interceptor. Logging out user...");
       logout();
     });

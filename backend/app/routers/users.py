@@ -152,6 +152,12 @@ async def update_user_endpoint(
     if not (current_user.role == 'admin' or current_user.id == user_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="このユーザーを編集する権限がありません")
 
+    # cmd_815 R13: 先方FB登録役の権の付与・剥奪は admin のみ(自分への付与も不可)
+    if "can_register_client_fb" in user_data.model_fields_set and current_user.role != 'admin':
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="先方FB登録役の権を変更できるのは管理者のみです")
+    if user_data.can_register_client_fb is None:
+        user_data.model_fields_set.discard("can_register_client_fb")
+
     updated_user = crud.update_user(db=db, db_user=db_user, user_in=user_data)
     return updated_user
 

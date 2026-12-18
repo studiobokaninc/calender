@@ -15,6 +15,7 @@ import {
     Stack
 } from '@mui/material';
 import { Retake } from '../../types';
+import { RetakePaintImage } from './RetakePaintImage';
 import { History as HistoryIcon } from '@mui/icons-material';
 
 interface RetakesListProps {
@@ -80,6 +81,7 @@ export const RetakesList: React.FC<RetakesListProps> = ({ retakes, loading, comp
                                                 {tc.comment}
                                             </Typography>
                                         )}
+                                        <RetakePaintImage tc={tc} />
                                     </Box>
                                 ))}
                             </Stack>
@@ -145,6 +147,7 @@ export const RetakesList: React.FC<RetakesListProps> = ({ retakes, loading, comp
                                                         {tc.comment}
                                                     </Typography>
                                                 )}
+                                                <RetakePaintImage tc={tc} />
                                             </Box>
                                         ))}
                                     </Stack>

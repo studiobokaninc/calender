@@ -1,5 +1,6 @@
+import os
 import logging
-from pydantic import BaseModel, Field, EmailStr, PrivateAttr, validator, root_validator, computed_field
+from pydantic import BaseModel, Field, EmailStr, PrivateAttr, validator, root_validator, computed_field, model_validator
 from typing import Optional, List, Dict, Any, ForwardRef, Literal
 from datetime import datetime, date, timezone
 from . import models # models をインポート
@@ -60,9 +61,9 @@ NEW_STATUS_ALIAS_MAP = {
     'client-ap': 'client_ap',
 }
 
-# task_status_redesign_v2: 旧19体系 → 新9体系への畳み込み。
+# task_status_redesign_v2: 旧19体系 → 新10体系(wt/mk/wip/qc/qc_fb/ap/client_ap/deliver/omit/completed)への畳み込み。
 # 移行マイグレーション後は不要だが、未移行の入力/レガシー値を実行時にも正規化する
-# （防御的措置）。有効9値: wt/mk/wip/qc/qc_fb/ap/client_ap/deliver/completed。
+# （防御的措置）。有効10値: wt/mk/wip/qc/qc_fb/ap/client_ap/deliver/omit/completed。
 LEGACY_PIPELINE_COLLAPSE_MAP = {
     'modeling': 'wip',
     'lookdev': 'wip',
@@ -169,10 +170,13 @@ class UserBase(BaseModel):
 class UserCreate(UserBase):
     email: EmailStr
     password: str
+    can_register_client_fb: Optional[bool] = False  # cmd_815 R13(作成口は admin のみ)
 
 class UserUpdate(UserBase):
     email: Optional[EmailStr] = None
     password: Optional[str] = None
+    # cmd_815 R13: 先方FB登録役の権。変更できるのは admin のみ(routers/users.py の PUT が検査)
+    can_register_client_fb: Optional[bool] = None
 
 class UserPasswordChange(BaseModel):
     current_password: str = Field(..., description="現在のパスワード")
@@ -184,6 +188,7 @@ class AvatarUpdate(BaseModel):
 class UserResponse(UserBase):
     id: int
     email: EmailStr
+    can_register_client_fb: Optional[bool] = False
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -987,8 +992,18 @@ class RetakeTimecodeCreate(RetakeTimecodeBase):
 class RetakeTimecode(RetakeTimecodeBase):
     id: int
     retake_id: int
+    has_paint: bool = False  # cmd_809 R05
+    resolution_status: Optional[str] = None  # cmd_809 R06
+    resolution_reason: Optional[str] = None
+    resolved_at: Optional[datetime] = None
+    resolved_by: Optional[int] = None
     class Config:
         from_attributes = True
+
+def _shot_from_task_enabled() -> bool:
+    """cmd_815 R22/R35: shot が無い/0 の発令を task の shot から補う。既定 on(家老裁定 12/18)。止めたい時だけ環境変数 RETAKE_SHOT_FROM_TASK を 0/false/off/no にする。"""
+    return os.getenv("RETAKE_SHOT_FROM_TASK", "").strip().lower() not in ("0", "false", "off", "no")
+
 
 class RetakeBase(BaseModel):
     shot_id: int
@@ -998,8 +1013,120 @@ class RetakeBase(BaseModel):
     deadline: Optional[datetime] = None
     assigned_to: Optional[int] = None
 
+# cmd_809 R01: 受け口の別名(旧名→正名)。正名は Calendar スキーマ名。
+# retake_id は廃して client_request_id、ref_* は attachments(参照の配列)へ、ref_*_count は無視。
+RETAKE_KEY_ALIASES = {
+    "direction": "overall_comment",
+    "due_date": "deadline",
+    "comments": "timecodes",
+    "markers": "timecodes",
+    "retake_id": "client_request_id",
+}
+RETAKE_SOURCES = ("internal_qc", "client_fb")
+
+
+def _retake_row_has_content(tc) -> bool:
+    """中身のある行 = timecode・comment・paint のいずれかが有る行(R06 で timecode 空可になる前提の定義)"""
+    if isinstance(tc, dict):
+        tcode, cmt, paint = tc.get("timecode"), tc.get("comment"), tc.get("paint_image")
+    else:
+        tcode, cmt, paint = getattr(tc, "timecode", None), getattr(tc, "comment", None), getattr(tc, "paint_image", None)
+    return bool((tcode or "").strip() or (cmt or "").strip() or paint)
+
+
 class RetakeCreate(RetakeBase):
+    # cmd_815 R22/R35: shot_id は受け口で任意に受け、RETAKE_SHOT_FROM_TASK が on(既定)の時 task の shot から補う。
+    # フラグを明示的に off(0/false/off/no)にした時は従前どおり shot_id 必須(欠ければ 422)。
+    shot_id: Optional[int] = None
     timecodes: List[RetakeTimecodeCreate] = []
+    # --- cmd_809 契約(会議室): 全て任意。鍵=client_request_id・FB ID=client_fb_ref ---
+    client_request_id: Optional[str] = Field(None, max_length=255)
+    source: Literal["internal_qc", "client_fb"] = "internal_qc"
+    client_fb_ref: Optional[str] = Field(None, max_length=255)
+    task_id: Optional[int] = None
+    task_missing_reason: Optional[str] = Field(None, max_length=255)  # 仮の名(改めがあれば従う)
+    asset_id: Optional[int] = None
+    asset_missing_reason: Optional[str] = Field(None, max_length=255)
+    reference_url: Optional[str] = None
+    attachments: Optional[List[str]] = Field(None, max_length=50)  # NAS パス等の参照のみ。本体は持たぬ
+    received_at: Optional[datetime] = None
+    thread_id: Optional[str] = Field(None, max_length=64)
+    message_id: Optional[str] = Field(None, max_length=64)
+    introduced_by: Optional[int] = None
+    # 別名で受けた名の控え(値は入れぬ)。送り手からは受け付けぬ(validator が先に捨てる)。
+    alias_used: List[str] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _absorb_aliases(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        data.pop("alias_used", None)
+        used: List[str] = []
+        for alias, canon in RETAKE_KEY_ALIASES.items():
+            if alias not in data:
+                continue
+            if data.get(alias) is None:
+                data.pop(alias)
+                continue
+            if data.get(canon) is not None:
+                raise ValueError(f"'{alias}' と '{canon}' が同時に送られました。正名 '{canon}' のみを送ってください")
+            if alias in ("comments", "markers") and "comments" in data and "markers" in data \
+                    and data.get("comments") is not None and data.get("markers") is not None:
+                raise ValueError("'comments' と 'markers' が同時に送られました。正名 'timecodes' のみを送ってください")
+            data[canon] = data.pop(alias)
+            used.append(alias)
+        # ref_*_count は送らず無視。ref_*(count 以外)は attachments(参照の配列)へ
+        ref_keys = [k for k in list(data.keys()) if isinstance(k, str) and k.startswith("ref_")]
+        refs: List[str] = []
+        for k in ref_keys:
+            v = data.pop(k)
+            if k.endswith("_count"):
+                continue
+            if v is None:
+                continue
+            if isinstance(v, str):
+                refs.append(v)
+            elif isinstance(v, list) and all(isinstance(x, str) for x in v):
+                refs.extend(v)
+            else:
+                raise ValueError(f"'{k}' は参照の文字列または文字列の配列で送ってください")
+            used.append("ref_*")
+        if refs:
+            if data.get("attachments") is not None:
+                raise ValueError("'ref_*' と 'attachments' が同時に送られました。正名 'attachments' のみを送ってください")
+            data["attachments"] = refs
+        # 未知キー拒否(移行完了後に環境変数で有効化。既定 off = 従前どおり黙って無視)
+        if os.getenv("RETAKE_STRICT_KEYS", "").strip().lower() in ("1", "true", "on", "yes"):
+            known = set(cls.model_fields.keys()) - {"alias_used"}
+            unknown = sorted(k for k in data.keys() if k not in known)
+            if unknown:
+                raise ValueError("未知のキーは受け付けません: " + ", ".join(str(k) for k in unknown))
+        data["alias_used"] = sorted(set(used))
+        return data
+
+    @model_validator(mode="after")
+    def _check_contract(self):
+        # R22/R35: shot_id 欠落は、補う設定(RETAKE_SHOT_FROM_TASK)が on で task_id が有る時だけ許す
+        if self.shot_id is None:
+            if not (_shot_from_task_enabled() and self.task_id is not None):
+                raise ValueError("shot_id は必須です")
+        # F1(12/17 13:04 引受): 本文もタイムコード行も無い空の発令を拒む
+        if not (self.overall_comment or "").strip() and not any(_retake_row_has_content(tc) for tc in self.timecodes):
+            raise ValueError("本文(overall_comment)も中身のあるタイムコード行も無い空の発令は受け付けません")
+        # R19: attachments は NAS パス等の「参照」のみ。長い本体(画像のバイト列等)は保存せず拒む
+        if self.attachments and any(len(a) > 1024 for a in self.attachments):
+            raise ValueError("attachments は参照(パス)のみ受け付けます。本体は送らないでください(1件1024文字まで)")
+        if self.client_request_id is not None and not self.client_request_id.strip():
+            raise ValueError("client_request_id が空です")
+        if self.source == "client_fb":
+            # 先方FBは task_id 必須(無ければ無い理由を名乗る)・asset は asset_id か理由
+            if self.task_id is None and not (self.task_missing_reason or "").strip():
+                raise ValueError("先方FBは task_id か task_missing_reason(無い理由)のどちらかが必要です")
+            if self.asset_id is None and not (self.asset_missing_reason or "").strip():
+                raise ValueError("先方FBは asset_id か asset_missing_reason(無い理由)のどちらかが必要です")
+        return self
 
 class Retake(RetakeBase):
     id: int
@@ -1007,13 +1134,44 @@ class Retake(RetakeBase):
     created_at: datetime
     updated_at: Optional[datetime] = None
     status_changed_by: Optional[int] = None
+    # cmd_809 R02: 契約列(読み出し用・全て任意)
+    client_request_id: Optional[str] = None
+    source: Optional[str] = None
+    client_fb_ref: Optional[str] = None
+    task_id: Optional[int] = None
+    task_missing_reason: Optional[str] = None
+    asset_id: Optional[int] = None
+    asset_missing_reason: Optional[str] = None
+    reference_url: Optional[str] = None
+    attachments: Optional[str] = None
+    received_at: Optional[datetime] = None
+    thread_id: Optional[str] = None
+    message_id: Optional[str] = None
+    closed_at: Optional[datetime] = None
+    closed_by: Optional[int] = None
+    closed_reason: Optional[str] = None
+    introduced_by: Optional[int] = None
+    acknowledged_at: Optional[datetime] = None  # cmd_815 R07
+    acknowledged_by: Optional[int] = None
     timecodes: List[RetakeTimecode] = []
+    stage: Optional[str] = None  # cmd_809 R11: 読む時に導出(列に持たぬ)
+    unacknowledged_days: Optional[int] = None  # cmd_815 R07: 未受領の経過日数(導出。受領済み・closed は None)
+    current_assignee_id: Optional[int] = None  # cmd_815 R12: 読む時に task の今の担当から導出(assigned_to は発令時の値のまま)
+    unresolved_rows: Optional[int] = None  # cmd_809 R06: 未対応の行数(導出)
     shot_code: Optional[str] = None
     project_name: Optional[str] = None
     assignee_name: Optional[str] = None
     creator_name: Optional[str] = None
     class Config:
         from_attributes = True
+
+class RetakeTimecodeResolutionUpdate(BaseModel):
+    resolution_status: Literal["resolved", "unresolved"]
+    resolution_reason: Optional[str] = None
+
+class RetakeRefsUpdate(BaseModel):
+    thread_id: Optional[str] = Field(None, max_length=64)
+    message_id: Optional[str] = Field(None, max_length=64)
 
 class RetakeStatusUpdate(BaseModel):
     status: Literal["open", "in_progress", "closed"]
@@ -1111,6 +1269,7 @@ class AssetResponse(AssetBase):
     id: int
     created_by: int
     created_at: datetime
+    version_duplicate: bool = False  # cmd_809 R17: 同じ カット・タスク・版 の行が他にもある(導出)
     class Config:
         from_attributes = True
 
@@ -1572,6 +1731,11 @@ class ReadonlyRetakeTimecode(BaseModel):
     id: int
     timecode: str
     comment: Optional[str] = None
+    has_paint: bool = False
+    resolution_status: Optional[str] = None
+    resolution_reason: Optional[str] = None
+    resolved_at: Optional[datetime] = None
+    resolved_by: Optional[int] = None
 
     class Config:
         from_attributes = True
@@ -1589,7 +1753,30 @@ class ReadonlyRetake(BaseModel):
     created_at: datetime
     updated_at: Optional[datetime] = None
     status_changed_by: Optional[int] = None
+    # cmd_809 R02: 契約列(読み出し用・全て任意)
+    client_request_id: Optional[str] = None
+    source: Optional[str] = None
+    client_fb_ref: Optional[str] = None
+    task_id: Optional[int] = None
+    task_missing_reason: Optional[str] = None
+    asset_id: Optional[int] = None
+    asset_missing_reason: Optional[str] = None
+    reference_url: Optional[str] = None
+    attachments: Optional[str] = None
+    received_at: Optional[datetime] = None
+    thread_id: Optional[str] = None
+    message_id: Optional[str] = None
+    closed_at: Optional[datetime] = None
+    closed_by: Optional[int] = None
+    closed_reason: Optional[str] = None
+    introduced_by: Optional[int] = None
+    acknowledged_at: Optional[datetime] = None  # cmd_815 R07
+    acknowledged_by: Optional[int] = None
     timecodes: List[ReadonlyRetakeTimecode] = []
+    stage: Optional[str] = None
+    unacknowledged_days: Optional[int] = None  # cmd_815 R07
+    current_assignee_id: Optional[int] = None  # cmd_815 R12
+    unresolved_rows: Optional[int] = None
 
     class Config:
         from_attributes = True

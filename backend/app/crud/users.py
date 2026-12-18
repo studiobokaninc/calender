@@ -34,7 +34,8 @@ def create_user(db: Session, user: schemas.UserCreate) -> models.User:
         furigana=user.furigana,
         language=user.language,
         hashed_password=hashed_password,
-        role=user.role or "user"
+        role=user.role or "user",
+        can_register_client_fb=bool(getattr(user, "can_register_client_fb", False)),  # cmd_815 R13(作成口は admin のみ)
     )
     db.add(db_user)
     db.commit()

@@ -2,12 +2,19 @@ from fastapi import APIRouter, Depends, HTTPException, Header, status, Form, Upl
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import or_, and_, func, text
 from typing import List, Optional
-from .. import models, schemas, database, security, status_transitions
+from .. import models, schemas, database, security, status_transitions, retake_lifecycle
+from ..crud import tasks as crud_tasks
 from ..crud.tasks import _resolve_dm_thread_id, _resolve_task_dm_thread_id, _recalc_shot_status, _enforce_status_transition
 from ..database import get_db
 from ..security import get_current_user
 from datetime import datetime
-from ..timezone import now_jst_naive
+from ..timezone import now_jst_naive, JST
+from ..services.audit_service import record_event
+from sqlalchemy.exc import IntegrityError
+import hashlib
+import re
+import base64
+import uuid
 import os
 import shutil
 import json as _json
@@ -39,6 +46,39 @@ def _get_pm_director_project_ids(db: Session, actor_id: int) -> List[int]:
     ).all()
     return [r.project_id for r in roles]
 
+def _env_on(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _reject_silent_actor_header(current_user: models.User, x_actor_user_id: Optional[int]) -> None:
+    """cmd_815 R13: admin でない本人が、自分以外の id を X-Actor-User-Id で名乗ったら黙って捨てず 403+理由で拒む。
+    環境変数 ACTOR_HEADER_STRICT=1 の時のみ(既定 off=従前どおり黙って自分の id を使う)。
+    CLI バイパス経路は current_user が既に名乗った本人ゆえ一致して通る。"""
+    if not _env_on("ACTOR_HEADER_STRICT"):
+        return
+    if current_user.role != 'admin' and x_actor_user_id and x_actor_user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="X-Actor-User-Id で別の利用者を名乗れるのは管理者のみです(自分の id と異なるヘッダは受け付けません)",
+        )
+
+
+# ACTOR relay 専用ロガー(名前固定)。本番は root=WARNING(main.py の basicConfig)ゆえ、
+# 通常の logger.info では app.log に残らぬ。このロガーだけ INFO を当て、propagate で root のハンドラ
+# (app.log / stderr)へ届ける(ハンドラ側に水準は無いので INFO 行がそのまま出る)。root の水準・他の INFO は不変。
+ACTOR_RELAY_LOGGER_NAME = "calender.actor_relay"
+actor_relay_logger = logging.getLogger(ACTOR_RELAY_LOGGER_NAME)
+actor_relay_logger.setLevel(logging.INFO)
+
+
+def _log_actor_relay(principal_id, actor_id) -> None:
+    """管理者の代理操作(X-Actor-User-Id)の記録。ID のみ・トークン等の秘密は出さぬ。"""
+    actor_relay_logger.info(
+        "ACTOR relay: principal admin user_id=%s acting as actor_id=%s",
+        principal_id, actor_id,
+    )
+
+
 def get_actor_user_id(
     x_actor_user_id: Optional[int] = Header(None),
     current_user: models.User = Depends(get_current_user)
@@ -52,12 +92,10 @@ def get_actor_user_id(
     """
     if current_user.role == 'admin':
         if x_actor_user_id:
-            logger.info(
-                "ACTOR relay: principal admin user_id=%s acting as actor_id=%s",
-                current_user.id, x_actor_user_id
-            )
+            _log_actor_relay(current_user.id, x_actor_user_id)
             return x_actor_user_id
         return current_user.id
+    _reject_silent_actor_header(current_user, x_actor_user_id)
     return current_user.id
 
 
@@ -89,33 +127,262 @@ async def get_actor_id_for_write_eps(
     current_user = await security.get_current_user(token=bearer or "", x_actor_user_id=x_actor_user_id, db=db)
     if current_user.role == 'admin':
         if x_actor_user_id:
-            logger.info(
-                "ACTOR relay: principal admin user_id=%s acting as actor_id=%s",
-                current_user.id, x_actor_user_id
-            )
+            _log_actor_relay(current_user.id, x_actor_user_id)
             return x_actor_user_id
         return current_user.id
+    _reject_silent_actor_header(current_user, x_actor_user_id)
     return current_user.id
 
+
+# --- cmd_815 R21: 閲覧口の所属検査 ---
+def _view_membership_enforced() -> bool:
+    """環境変数 VIEW_MEMBERSHIP_ENFORCE=1 の時だけ、閲覧口が案件の所属を検める。既定 off=今の挙動(認証のみ)。"""
+    return _env_on("VIEW_MEMBERSHIP_ENFORCE")
+
+
+def _member_project_ids(db: Session, user: models.User) -> Optional[List[int]]:
+    """利用者が所属する案件 id(score_user_roles に行が有る・または案件の task の担当)。admin は None(=全件)。"""
+    if user.role == 'admin':
+        return None
+    ids = {r[0] for r in db.query(models.ScoreUserRole.project_id).filter(models.ScoreUserRole.user_id == user.id).all()}
+    ids |= {r[0] for r in db.query(models.Task.project_id).filter(models.Task.assigned_to == user.id).distinct().all() if r[0] is not None}
+    return sorted(ids)
+
+
+def _require_project_member(db: Session, user: models.User, project_id: int) -> None:
+    if not _view_membership_enforced():
+        return
+    ids = _member_project_ids(db, user)
+    if ids is not None and project_id not in ids:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="この案件の閲覧権がありません(案件に所属していません)")
+
+
 # --- Write APIs (18 endpoints) ---
+
+def _retake_fingerprint(shot_id, task_id, overall_comment, rows) -> str:
+    """冪等の「中身が同じ」判定: shot_id・task_id・overall_comment・timecodes(timecode,comment)の正規化ハッシュ"""
+    norm = {
+        "shot_id": shot_id,
+        "task_id": task_id,
+        "overall_comment": (overall_comment or "").strip(),
+        "timecodes": sorted(((t or "").strip(), (c or "").strip()) for t, c in rows),
+    }
+    return hashlib.sha256(_json.dumps(norm, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+PAINT_ALLOWED_MIMES = ("image/png", "image/jpeg", "image/webp", "image/gif")
+
+
+# cmd_815 R05: 既定の上限(復号後バイト)。Score 控えの実測最大 6,097,406 バイト(12/18 会議室)を収める 10 MiB。
+# RETAKE_PAINT_MAX_BYTES で上書き、0 以下を明示すると無制限。
+PAINT_DEFAULT_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _paint_max_bytes() -> Optional[int]:
+    raw = os.getenv("RETAKE_PAINT_MAX_BYTES", "").strip()
+    if not raw:
+        return PAINT_DEFAULT_MAX_BYTES
+    try:
+        n = int(raw)
+    except ValueError:
+        return PAINT_DEFAULT_MAX_BYTES
+    return n if n > 0 else None
+
+
+def _omit_paint_enabled() -> bool:
+    """cmd_815 R05: 一覧から paint 本体を外す(has_paint と取得口のみ)。環境変数 RETAKE_LIST_OMIT_PAINT_BODY=1 で有効・既定 off。"""
+    return os.getenv("RETAKE_LIST_OMIT_PAINT_BODY", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _retakes_for_list(rows):
+    """一覧の返り。フラグ on なら pydantic 化して timecodes[].paint_image を None にする(ORM は変えぬ=DB へ書かれぬ)。"""
+    if not _omit_paint_enabled():
+        return rows
+    out = []
+    for r in rows:
+        m = schemas.Retake.model_validate(r)
+        for tc in m.timecodes:
+            tc.has_paint = bool(tc.paint_image) or tc.has_paint
+            tc.paint_image = None
+        out.append(m)
+    return out
+
+
+def _paint_strip_prefix(data: str) -> str:
+    if data.startswith("data:") and "," in data[:200]:
+        return data.split(",", 1)[1]
+    return data
+
+
+def _paint_decoded_size(data: str) -> int:
+    """base64 本文の復号後バイト数の見積り(data URL 接頭辞は除く)"""
+    b64 = _paint_strip_prefix(data).strip()
+    pad = b64.count("=", max(0, len(b64) - 2))
+    return max(0, (len(b64) * 3) // 4 - pad)
+
+
+def _asset_version_normalize_enabled() -> bool:
+    """cmd_815 R17: 版の表記ゆれ("1"=="v1")を同じ版として扱う。環境変数 ASSET_VERSION_NORMALIZE=1 で有効・既定 off(今の完全一致のまま)。"""
+    return os.getenv("ASSET_VERSION_NORMALIZE", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _normalize_asset_version(v) -> str:
+    """"v1"・"V01"・" 1 " → "1"。数字だけに直せぬ版(例 "final")は小文字・前後空白除去のみ。"""
+    s = str(v if v is not None else "").strip().lower()
+    m = re.match(r"^v?0*(\d+)$", s)
+    return m.group(1) if m else s
+
+
+def _unprocessable(detail: str):
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+
 
 @router.post("/retakes", response_model=schemas.Retake, status_code=status.HTTP_201_CREATED)
 def create_retake(
     retake_in: schemas.RetakeCreate,
+    response: Response,
     db: Session = Depends(get_db),
-    actor_id: int = Depends(get_actor_user_id)
+    actor_id: int = Depends(get_actor_user_id),
+    current_user: models.User = Depends(get_current_user),
 ):
+    source = retake_in.source or "internal_qc"
+
+    # R19/R13: 先方FB登録口は admin または「先方FB登録役」の権(users.can_register_client_fb)を持つ者のみ。
+    # 名乗り(ヘッダ)は使わず認証した本人の id に固定する。Score 道(internal_qc)には掛けぬ。
+    if source == "client_fb":
+        if current_user.role != "admin" and not current_user.can_register_client_fb:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="先方FBの登録は先方FB登録役(権を付与された利用者または管理者)のみ可能です")
+        actor_id = current_user.id
+
+    # R13: 名乗った id が実在・有効でなければ 422+理由(Step A はリテイク受け口に限る)
+    actor_user = db.query(models.User).filter(models.User.id == actor_id).first()
+    if actor_user is None:
+        raise _unprocessable("操作者の id が存在しません")
+    if not actor_user.is_active:
+        raise _unprocessable("操作者のアカウントが無効です")
+
+    # R22/R35: shot_id が欠落または 0 で task_id が有る時、RETAKE_SHOT_FROM_TASK が on(既定)なら task の shot から補う
+    # (案4。shot の無い task は補えず従前どおり 422・shot_id=0 の行を増やさぬ)。0/false/off/no で止めれば従前どおり shot 必須。
+    if schemas._shot_from_task_enabled() and retake_in.task_id is not None and not retake_in.shot_id:
+        _t = db.query(models.Task).filter(models.Task.id == retake_in.task_id).first()
+        if _t is None:
+            raise _unprocessable("task_id に該当するタスクが存在しません")
+        if _t.shot_id is None:
+            raise _unprocessable("この task には shot が無く、shot_id を補えません。shot の無い task への発令は受け付けておりません")
+        retake_in.shot_id = _t.shot_id
+
+    # R04: shot の実在・task/asset の所属検査
+    shot = db.query(models.Shot).filter(models.Shot.id == retake_in.shot_id).first()
+    if shot is None:
+        raise _unprocessable("shot_id に該当するカットが存在しません")
+    task = None
+    if retake_in.task_id is not None:
+        task = db.query(models.Task).filter(models.Task.id == retake_in.task_id).first()
+        if task is None:
+            raise _unprocessable("task_id に該当するタスクが存在しません")
+        # N3: task 側の shot が空なら通す(asset と同じ扱い)。空でなく食い違う時だけ拒む
+        if task.shot_id is not None and task.shot_id != shot.id:
+            raise _unprocessable("task_id が shot_id のカットに属していません")
+    if retake_in.asset_id is not None:
+        asset = db.query(models.Asset).filter(models.Asset.id == retake_in.asset_id).first()
+        if asset is None:
+            raise _unprocessable("asset_id に該当するアセットが存在しません")
+        if asset.shot_id is not None and asset.shot_id != shot.id:
+            raise _unprocessable("asset_id が shot_id のカットに属していません")
+        if retake_in.task_id is not None and asset.task_id is not None and asset.task_id != retake_in.task_id:
+            raise _unprocessable("asset_id が task_id のタスクに属していません")
+
+    # R05: ペイント画像の MIME・上限を受け口で検査し、超えたら理由つきで拒む。
+    # 上限は環境変数 RETAKE_PAINT_MAX_BYTES(未設定/0 以下 = 無制限。実測で数を決めるまで今の送り手を拒まぬ)。
+    paint_max = _paint_max_bytes()
+    for i, tc in enumerate(retake_in.timecodes):
+        if not tc.paint_image:
+            continue
+        mime = (tc.paint_mime or "image/png").lower()
+        if mime not in PAINT_ALLOWED_MIMES:
+            raise _unprocessable(f"timecodes[{i}] の paint_mime は許可外です(許可: {', '.join(PAINT_ALLOWED_MIMES)})")
+        if paint_max is not None:
+            size = _paint_decoded_size(tc.paint_image)
+            if size > paint_max:
+                raise _unprocessable(f"timecodes[{i}] のペイント画像が上限を超えています(上限 {paint_max} バイト・実寸 約{size} バイト)")
+
+    # R12: assigned_to は指定があればその id(実在・有効)、なければ task の担当者から補う
+    assigned_to = retake_in.assigned_to
+    if assigned_to is not None:
+        assignee = db.query(models.User).filter(models.User.id == assigned_to).first()
+        if assignee is None:
+            raise _unprocessable("assigned_to のユーザーが存在しません")
+        if not assignee.is_active:
+            raise _unprocessable("assigned_to のアカウントが無効です")
+    elif task is not None:
+        assigned_to = task.assigned_to
+
+    # introduced_by(伝えた人): 実在 id のみ・推して埋めぬ
+    if retake_in.introduced_by is not None:
+        if db.query(models.User.id).filter(models.User.id == retake_in.introduced_by).first() is None:
+            raise _unprocessable("introduced_by のユーザーが存在しません")
+
+    # R03: 冪等。同じ (source, client_request_id) で中身が同じなら 200 で既存行、違えば 409
+    new_fp = _retake_fingerprint(
+        shot.id, retake_in.task_id, retake_in.overall_comment,
+        [(t.timecode, t.comment) for t in retake_in.timecodes],
+    )
+
+    def _existing_response():
+        ex = db.query(models.Retake).filter(
+            models.Retake.source == source,
+            models.Retake.client_request_id == retake_in.client_request_id,
+        ).first()
+        if ex is None:
+            return None
+        ex_fp = _retake_fingerprint(
+            ex.shot_id, ex.task_id, ex.overall_comment,
+            [(t.timecode, t.comment) for t in ex.timecodes],
+        )
+        if ex_fp != new_fp:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="同じ client_request_id で中身の異なる発令が既に登録されています",
+            )
+        response.status_code = status.HTTP_200_OK
+        return ex
+
+    if retake_in.client_request_id is not None:
+        ex = _existing_response()
+        if ex is not None:
+            retake_lifecycle.attach_derived(db, [ex])
+            return ex
+
+    now = now_jst_naive()
+    received_at = retake_in.received_at or now
+    if received_at.tzinfo is not None:
+        received_at = received_at.astimezone(JST).replace(tzinfo=None)
     db_retake = models.Retake(
         shot_id=retake_in.shot_id,
         overall_comment=retake_in.overall_comment,
         priority=retake_in.priority,
         deadline=retake_in.deadline,
+        assigned_to=assigned_to,
         created_by=actor_id,
-        created_at=now_jst_naive()
+        created_at=now,
+        updated_at=now,  # cmd_809 R10: 作成時から埋める(既存行の遡及補填はせぬ)
+        client_request_id=retake_in.client_request_id,
+        source=source,
+        client_fb_ref=retake_in.client_fb_ref,
+        task_id=retake_in.task_id,
+        task_missing_reason=retake_in.task_missing_reason,
+        asset_id=retake_in.asset_id,
+        asset_missing_reason=retake_in.asset_missing_reason,
+        reference_url=retake_in.reference_url,
+        attachments=_json.dumps(retake_in.attachments, ensure_ascii=False) if retake_in.attachments else None,
+        received_at=received_at,
+        thread_id=retake_in.thread_id,
+        message_id=retake_in.message_id,
+        introduced_by=retake_in.introduced_by,
     )
     db.add(db_retake)
     db.flush()
-    
+
     for tc in retake_in.timecodes:
         db_tc = models.RetakeTimecode(
             retake_id=db_retake.id,
@@ -125,7 +392,57 @@ def create_retake(
             paint_mime=tc.paint_mime or "image/png"
         )
         db.add(db_tc)
-    
+
+    # R08(後継): 同じ task・同じ送り手の先の open なリテイクを閉じる(同一取引)
+    retake_lifecycle.close_superseded_retakes(db, db_retake, actor_id)
+    # R14-B: Score 道の発令は Calendar 自身が同一取引の中で task を qc_fb へ替える(役職の関を通さぬ内部書込)。
+    # 先方FBは対象外。admin の JWT の道はもとより素通り。非 admin の道・on 運用時に効く。
+    if task is not None and source == "internal_qc":
+        retake_lifecycle.apply_qc_fb_from_retake(db, task, actor_id)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        # 同鍵の同時送信(一意索引に負けた側)。巻き戻して既存行を引き直す
+        db.rollback()
+        if retake_in.client_request_id is not None:
+            ex = _existing_response()
+            if ex is not None:
+                return ex
+        raise
+    db.refresh(db_retake)
+    retake_lifecycle.attach_derived(db, [db_retake])
+
+    # R01: 別名で受けた回数を計数(名前のみ・本文/値は入れぬ)。commit 後に書く(record_event が commit するため)
+    if retake_in.alias_used:
+        record_event(
+            db, "retake.alias_used", actor_uid=actor_id,
+            target_type="retake", target_id=db_retake.id,
+            detail={"aliases": retake_in.alias_used, "source": source},
+        )
+    return db_retake
+
+
+@router.patch("/retakes/{id}/refs", response_model=schemas.Retake)
+def update_retake_refs(
+    id: int,
+    refs_in: schemas.RetakeRefsUpdate,
+    db: Session = Depends(get_db),
+    actor_id: int = Depends(get_actor_user_id),
+    current_user: models.User = Depends(get_current_user),
+):
+    """R20: Score が後から thread_id / message_id を付けられる更新口。
+    書込は当該リテイクの作成者・登録役(暫定 admin)のみ。"""
+    db_retake = db.query(models.Retake).filter(models.Retake.id == id).first()
+    if not db_retake:
+        raise HTTPException(status_code=404, detail="Retake not found")
+    if not (current_user.role == "admin" or db_retake.created_by in (actor_id, current_user.id)):
+        raise HTTPException(status_code=403, detail="このリテイクの参照を更新する権限がありません")
+    data = refs_in.model_dump(exclude_unset=True)
+    for k in ("thread_id", "message_id"):
+        if k in data:
+            setattr(db_retake, k, data[k])
+    db_retake.updated_at = now_jst_naive()
     db.commit()
     db.refresh(db_retake)
     return db_retake
@@ -143,9 +460,87 @@ def update_retake_status(
     db_retake.status = status_in.status
     db_retake.updated_at = now_jst_naive()
     db_retake.status_changed_by = actor_id
+    if status_in.status == "closed":
+        # R08: 手動 closed の印。全行済でも自動では閉じず、閉じる時に「未対応n行」を名乗るだけ(R06)
+        db_retake.closed_at = db_retake.updated_at
+        db_retake.closed_by = actor_id
+        db_retake.closed_reason = "manual"
     db.commit()
     db.refresh(db_retake)
+    retake_lifecycle.attach_derived(db, [db_retake])
     return db_retake
+
+
+@router.post("/retakes/{id}/acknowledge", response_model=schemas.Retake)
+def acknowledge_retake(
+    id: int,
+    db: Session = Depends(get_db),
+    actor_id: int = Depends(get_actor_user_id),
+    current_user: models.User = Depends(get_current_user),
+):
+    """cmd_815 R07: 作業側が「受け取った」と明示して返す口。GET では受領を付けぬ(読みに書込副作用を持たせぬ)。
+    書ける者=admin・発令者・リテイクの担当者・task の担当者。最初の受領を残し、再送は 200 で既存を返す(上書きせぬ)。"""
+    db_retake = db.query(models.Retake).filter(models.Retake.id == id).first()
+    if not db_retake:
+        raise HTTPException(status_code=404, detail="Retake not found")
+    allowed = {db_retake.created_by, db_retake.assigned_to}
+    if db_retake.task_id:
+        t_asg = db.query(models.Task.assigned_to).filter(models.Task.id == db_retake.task_id).scalar()
+        allowed.add(t_asg)
+    if not (current_user.role == "admin" or actor_id in allowed):
+        raise HTTPException(status_code=403, detail="このリテイクを受領する権限がありません")
+    if db_retake.acknowledged_at is None:
+        now = now_jst_naive()
+        db_retake.acknowledged_at = now
+        db_retake.acknowledged_by = actor_id
+        db_retake.updated_at = now
+        db.commit()
+        db.refresh(db_retake)
+    retake_lifecycle.attach_derived(db, [db_retake])
+    return db_retake
+
+
+@router.patch("/retakes/timecodes/{tc_id}/resolution", response_model=schemas.RetakeTimecode)
+def update_retake_timecode_resolution(
+    tc_id: int,
+    res_in: schemas.RetakeTimecodeResolutionUpdate,
+    db: Session = Depends(get_db),
+    actor_id: int = Depends(get_actor_user_id),
+    current_user: models.User = Depends(get_current_user),
+):
+    """R06: 行ごとの対応結果(対応済/未対応・理由)を書く口。書込は当該リテイクの作成者・担当者・admin。
+    全行が済になってもリテイクは閉じぬ。"""
+    tc = db.query(models.RetakeTimecode).filter(models.RetakeTimecode.id == tc_id).first()
+    if not tc:
+        raise HTTPException(status_code=404, detail="Retake timecode not found")
+    rt = db.query(models.Retake).filter(models.Retake.id == tc.retake_id).first()
+    if not (current_user.role == "admin" or actor_id in (rt.created_by, rt.assigned_to)):
+        raise HTTPException(status_code=403, detail="この行の対応結果を書く権限がありません")
+    tc.resolution_status = res_in.resolution_status
+    tc.resolution_reason = res_in.resolution_reason
+    tc.resolved_at = now_jst_naive() if res_in.resolution_status == "resolved" else None
+    tc.resolved_by = actor_id if res_in.resolution_status == "resolved" else None
+    rt.updated_at = now_jst_naive()
+    db.commit()
+    db.refresh(tc)
+    return tc
+
+
+@router.get("/retakes/timecodes/{tc_id}/paint")
+def get_retake_timecode_paint(
+    tc_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """R05: ペイント画像をバイトで返す口(Content-Type=paint_mime)。"""
+    tc = db.query(models.RetakeTimecode).filter(models.RetakeTimecode.id == tc_id).first()
+    if not tc or not tc.paint_image:
+        raise HTTPException(status_code=404, detail="Paint not found")
+    try:
+        raw = base64.b64decode(_paint_strip_prefix(tc.paint_image), validate=False)
+    except Exception:
+        raise HTTPException(status_code=422, detail="ペイント画像が base64 として読めません")
+    return Response(content=raw, media_type=tc.paint_mime or "image/png")
 
 @router.post("/shots/{id}/approve", response_model=schemas.ShotResponse)
 def approve_shot(
@@ -169,14 +564,17 @@ def approve_shot(
             canonical_from = schemas.canonicalize_task_status(raw_status)
             _enforce_status_transition(db, actor_id, db_shot.project_id, canonical_from, "ap", task_id=t.id)
             t.status = models.TaskStatus.AP
+            retake_lifecycle.close_internal_retakes_on_ap(db, t.id, actor_id)  # cmd_809 R08
             db.add(models.TaskStatusHistory(
                 task_id=t.id,
                 status=t.status,
                 changed_at=now_jst_naive(),
-                changed_by=actor_id
+                changed_by=actor_id,
+                change_source='score_approve'  # cmd_809 R15: approve の二口(shot/task)に道の印
             ))
     except status_transitions.TransitionError as exc:
         db.rollback()
+        crud_tasks.audit_transition_rejected(db, exc, "score_approve_shot")  # cmd_809 R16
         body = dict(exc.body)
         http_status_code = body.pop("http_status", 409)
         raise HTTPException(status_code=http_status_code, detail=body)
@@ -203,16 +601,19 @@ def approve_task(
     try:
         warning = _enforce_status_transition(db, actor_id, db_task.project_id, canonical_from, "ap", task_id=db_task.id)
     except status_transitions.TransitionError as exc:
+        crud_tasks.audit_transition_rejected(db, exc, "score_approve_task")  # cmd_809 R16
         body = dict(exc.body)
         http_status_code = body.pop("http_status", 409)
         raise HTTPException(status_code=http_status_code, detail=body)
 
     db_task.status = models.TaskStatus.AP
+    retake_lifecycle.close_internal_retakes_on_ap(db, db_task.id, actor_id)  # cmd_809 R08
     db.add(models.TaskStatusHistory(
         task_id=db_task.id,
         status=db_task.status,
         changed_at=now_jst_naive(),
-        changed_by=actor_id
+        changed_by=actor_id,
+        change_source='score_approve'  # cmd_809 R15
     ))
     if db_task.shot_id:
         _recalc_shot_status(db, db_task.shot_id)
@@ -427,7 +828,31 @@ def list_assets(
         shot_ids = [row.id for row in db.query(models.Shot.id).filter(models.Shot.project_id == project_id).all()]
         task_ids = [row.id for row in db.query(models.Task.id).filter(models.Task.project_id == project_id).all()]
         q = q.filter(or_(models.Asset.shot_id.in_(shot_ids), models.Asset.task_id.in_(task_ids)))
-    return q.all()
+    rows = q.all()
+    # cmd_809 R17: 既存の重複行は触らず、読みの返りで「版が重なっている」と名乗る(導出・DBに持たぬ)
+    keys = {(a.shot_id, a.task_id, a.version) for a in rows if a.shot_id is not None and a.task_id is not None}
+    dup_keys = set()
+    norm = _asset_version_normalize_enabled()
+    if keys:
+        shot_set = {k[0] for k in keys}
+        if norm:
+            # R17: 版の表記を揃えて数える(フラグ on のみ)
+            from collections import Counter
+            cnt = Counter()
+            for s_id, t_id, ver in db.query(models.Asset.shot_id, models.Asset.task_id, models.Asset.version).filter(
+                models.Asset.shot_id.in_(shot_set), models.Asset.task_id.isnot(None),
+            ).all():
+                cnt[(s_id, t_id, _normalize_asset_version(ver))] += 1
+            dup_keys = {k for k, n in cnt.items() if n > 1}
+        else:
+            grouped = db.query(models.Asset.shot_id, models.Asset.task_id, models.Asset.version, func.count(models.Asset.id)).filter(
+                models.Asset.shot_id.in_(shot_set), models.Asset.task_id.isnot(None),
+            ).group_by(models.Asset.shot_id, models.Asset.task_id, models.Asset.version).having(func.count(models.Asset.id) > 1).all()
+            dup_keys = {(g[0], g[1], g[2]) for g in grouped}
+    for a in rows:
+        k = (a.shot_id, a.task_id, _normalize_asset_version(a.version) if norm else a.version)
+        a.version_duplicate = k in dup_keys
+    return rows
 
 @router.post("/assets", response_model=schemas.AssetResponse, status_code=status.HTTP_201_CREATED)
 def upload_asset(
@@ -465,12 +890,60 @@ def upload_asset(
     assets_dir = BASE_DIR / "static" / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
 
+    # cmd_809 R17: ファイルを書く前に (shot, task, 版) の重複を検べ 409 で拒む(新規の登録のみ・版は完全一致で比べる)。
+    # shot または task が空の組は検査の外。DB の一意縛りは張らぬ(既存の重複行があるため)。
+    if shot_id is not None and task_id is not None:
+        if _asset_version_normalize_enabled():
+            # cmd_815 R17: 版の表記を揃えて比べる("1" == "v1" == "V01")。フラグ ASSET_VERSION_NORMALIZE(既定 off)
+            want = _normalize_asset_version(version)
+            dup = next((v for (v,) in db.query(models.Asset.version).filter(
+                models.Asset.shot_id == shot_id, models.Asset.task_id == task_id,
+            ).all() if _normalize_asset_version(v) == want), None)
+            dup = True if dup is not None else None
+        else:
+            dup = db.query(models.Asset.id).filter(
+                models.Asset.shot_id == shot_id,
+                models.Asset.task_id == task_id,
+                models.Asset.version == version,
+            ).first()
+        if dup is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="同じ カット・タスク・版 のアセットが既に登録されています",
+            )
+
     shot_id_str = str(shot_id) if shot_id is not None else "none"
     file_path = assets_dir / f"shot_{shot_id_str}_task_{task_id}_{version}_{file.filename}"
+    # 既存の同名ファイルは上書きせぬ(既存を壊さぬ)
+    if file_path.exists():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="同名のファイルが既に存在します")
+    # 一時名で書き、成功後に本名へ(既存があれば置き換えず失敗)。失敗時は自分が作った物だけ消す。
+    tmp_path = assets_dir / f".uploading_{uuid.uuid4().hex}"
+    created_final = False
     try:
-        with open(file_path, "wb") as f:
+        with open(tmp_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
+        try:
+            os.link(tmp_path, file_path)  # 本名が既にあれば FileExistsError(上書きせぬ)
+            created_final = True
+            tmp_path.unlink(missing_ok=True)
+        except FileExistsError:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="同名のファイルが既に存在します")
+        except OSError:
+            # ハードリンク非対応の置き場所: 存在を再確認の上で改名
+            if file_path.exists():
+                tmp_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="同名のファイルが既に存在します")
+            os.replace(tmp_path, file_path)
+            created_final = True
+    except HTTPException:
+        raise
     except OSError as e:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"ファイルの保存に失敗しました: {e}"
@@ -490,10 +963,11 @@ def upload_asset(
         db.refresh(db_asset)
     except Exception as e:
         db.rollback()
-        try:
-            file_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        if created_final:  # 自分が作った物だけ消す(既存の同名ファイルは上の検査で来ない)
+            try:
+                file_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"アセットの DB 保存に失敗しました: {e}"
@@ -911,7 +1385,8 @@ def get_my_retakes(
         r.shot_code = sc
         r.project_name = pn
         r.creator_name = cn
-    return [r for r, sc, pn, cn in results]
+    retake_lifecycle.attach_derived(db, [r for r, sc, pn, cn in results])  # cmd_809 R11
+    return _retakes_for_list([r for r, sc, pn, cn in results])
 
 @router.get("/me/timecards", response_model=List[schemas.Timecard])
 def get_my_timecards(
@@ -1005,6 +1480,7 @@ def get_score_production_tracker(
 ):
     """【制作現場専用】ショット・タスク進捗およびリテイク・トラブル状況を取得"""
     from sqlalchemy import func
+    _require_project_member(db, current_user, project_id)  # cmd_815 R21(フラグ時のみ)
     
     # 1. プロジェクトに紐づくすべてのショットを取得
     shots = db.query(models.Shot).filter(models.Shot.project_id == project_id).order_by(models.Shot.seq_code, models.Shot.display_order).all()
@@ -1165,8 +1641,12 @@ def get_all_projects_production_summary(
 
 @router.get("/retakes", response_model=List[schemas.Retake])
 def list_retakes(
+    response: Response,
     shot_id: Optional[int] = None,
     project_id: Optional[int] = None,
+    limit: Optional[int] = Query(None, ge=1, le=500, description="cmd_809 R11: 指定時のみ頁送り(総数は X-Total-Count)。未指定は従前どおり全件"),
+    offset: int = Query(0, ge=0),
+    unacknowledged_days: Optional[int] = Query(None, ge=0, description="cmd_815 R07: 未受領(acknowledged_at 無し・closed でない)のまま N 日以上経ったものだけ"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(security.get_current_user),
 ):
@@ -1190,15 +1670,30 @@ def list_retakes(
         query = query.filter(models.Retake.shot_id == shot_id)
     if project_id:
         query = query.filter(models.Shot.project_id == project_id)
+    if unacknowledged_days is not None:
+        query = query.filter(*retake_lifecycle.unacknowledged_filter(unacknowledged_days))
+    # cmd_815 R21(フラグ時のみ): admin 以外は所属する案件の分だけ返す。案件を名指しして所属外なら 403
+    if _view_membership_enforced():
+        _mine = _member_project_ids(db, current_user)
+        if _mine is not None:
+            if project_id and project_id not in _mine:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="この案件の閲覧権がありません(案件に所属していません)")
+            query = query.filter(models.Shot.project_id.in_(_mine))
 
-    results = query.order_by(models.Retake.created_at.desc()).all()
+    query = query.order_by(models.Retake.created_at.desc(), models.Retake.id.desc())
+    if limit is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+        results = query.offset(offset).limit(limit).all()
+    else:
+        results = query.all()
 
     for r, sc, pn, cn, an in results:
         r.shot_code = sc
         r.project_name = pn
         r.creator_name = cn
         r.assignee_name = an
-    return [r for r, sc, pn, cn, an in results]
+    retake_lifecycle.attach_derived(db, [r for r, sc, pn, cn, an in results])
+    return _retakes_for_list([r for r, sc, pn, cn, an in results])
 
 @router.get("/troubles", response_model=List[schemas.Trouble])
 def list_troubles(
@@ -1519,6 +2014,12 @@ def get_my_project_detail(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
+    # cmd_815 R21(フラグ時のみ): 操作者が案件に所属していなければ 403
+    if _view_membership_enforced():
+        _actor = db.query(models.User).filter(models.User.id == actor_id).first()
+        if _actor is not None:
+            _require_project_member(db, _actor, id)
+
     # オフラインプロジェクトは PM/Director でもアクセス不可
     if project.display_status != 'online':
         raise HTTPException(status_code=403, detail="Access denied for offline project")
@@ -1748,6 +2249,7 @@ def get_project_roles(
     current_user: models.User = Depends(get_current_user)
 ):
     """プロジェクトのDirector/PMなど制作ロールをまとめて返す。role名→user_id の辞書形式。"""
+    _require_project_member(db, current_user, project_id)  # cmd_815 R21(フラグ時のみ)
     project = db.query(models.Project).filter(models.Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="プロジェクトが見つかりません")

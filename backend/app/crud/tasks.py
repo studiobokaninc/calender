@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 from ..status_meta import COMPLETED_STATUSES
 from .. import status_transitions
 from ..services.audit_service import record_status_conversion
+from .. import retake_lifecycle
 
 # task_status_redesign_v2 のカテゴリ集合（status_meta を単一の真実として参照）
 _COMPLETED_STATUSES = set(COMPLETED_STATUSES)
@@ -93,12 +94,40 @@ def _enforce_status_transition(
     if not violation:
         return None
     if mode == "on":
-        raise status_transitions.TransitionError(violation)
+        err = status_transitions.TransitionError(violation)
+        # cmd_809 R16: 拒否の監査行用の文脈(本文は入れぬ。id・状態・要る役職・経路のみ)
+        err.audit_context = {
+            "task_id": task_id, "actor_id": actor_id, "from": from_status, "to": to_status,
+            "required_role": violation.get("required_role"), "error": violation.get("error"),
+        }
+        raise err
     logger.warning(
         "TASK_TRANSITION_ENFORCE=warn: 違法/未確定/役職不足の遷移を許可 task_id=%s %s→%s error=%s",
         task_id, from_status, to_status, violation.get("error"),
     )
     return violation
+
+
+def audit_transition_rejected(db: Session, exc, route: str) -> None:
+    """cmd_809 R16: 役職の関で拒んだ折に監査行を一つ(task の id・操作者の id・元と先の状態・要る役職・経路のみ。本文なし)。
+    record_event は commit するため、呼び出し側が副作用を巻き戻す(rollback)後に書く: ここで先に rollback する。
+    warn(拒まぬ)は従前の logger.warning のみで、監査行は書かぬ。失敗は本処理を巻き込まぬ。"""
+    ctx = getattr(exc, "audit_context", None)
+    if not ctx:
+        return
+    try:
+        db.rollback()
+        from ..services.audit_service import record_event
+        record_event(
+            db, "task.transition_rejected", actor_uid=ctx.get("actor_id"),
+            target_type="task", target_id=ctx.get("task_id"),
+            detail={
+                "from": ctx.get("from"), "to": ctx.get("to"),
+                "required_role": ctx.get("required_role"), "error": ctx.get("error"), "route": route,
+            },
+        )
+    except Exception as e:  # 監査の失敗で拒否の応答を壊さぬ
+        logger.warning("transition rejection audit failed (non-fatal): %s", e)
 
 
 def _enforce_assignee_change(
@@ -809,7 +838,7 @@ def update_task(
     締切超過による自動遷移は廃止。auto_delayed カラムは互換のため残すが本メソッドから触れない。
 
     actor_id: 操作者ユーザーID。ステータス履歴の changed_by と通知の自己抑制/actor_id に使用。
-    未指定時は担当者(assigned_to)を changed_by に用いる（後方互換）。
+    未指定(None)時は changed_by を NULL のまま刻む（cmd_809 R15: 担当者で埋めぬ）。
     """
     change_time = now_jst_naive()
     original_due_date = db_task.due_date
@@ -822,15 +851,21 @@ def update_task(
 
     # --- CON-3/CON-4/CON-5: 検証は全setattrより前・canonicalize後の値で行う ---
     transition_warning = None
+    retake_exempt_qc_fb = False
     raw_new_status = update_data.get("status", update_data.get("taskStatus"))
     if raw_new_status is not None:
         raw_new_status_str = raw_new_status.value if hasattr(raw_new_status, "value") else raw_new_status
         canonical_from = schemas.canonicalize_task_status(original_status)
         canonical_to = schemas.canonicalize_task_status(raw_new_status_str)
         if canonical_from != canonical_to:
-            transition_warning = _enforce_status_transition(
-                db, actor_id, db_task.project_id, canonical_from, canonical_to, task_id=db_task.id,
-            )
+            # cmd_809 R14-A: 同じ task に同じ actor が作った open のリテイクが在る時のみ、qc_fb の役職検査を免除
+            # (Score が発令の直後に送る qc_fb 更新を Calendar の役職の関で拒まぬ。時間の窓は使わぬ)。
+            if canonical_to == "qc_fb" and retake_lifecycle.actor_has_open_retake_for_task(db, actor_id, db_task.id):
+                retake_exempt_qc_fb = True
+            else:
+                transition_warning = _enforce_status_transition(
+                    db, actor_id, db_task.project_id, canonical_from, canonical_to, task_id=db_task.id,
+                )
 
     # --- F681-3: assigned_to(担当者)変更ゲート。status遷移検証(上のブロック)とは
     # 独立した別ゲート(混同禁止)。こちらも全setattrより前・canonicalize不要の生値で判定する。
@@ -991,9 +1026,16 @@ def update_task(
             task_id=db_task.id,
             status=new_status,
             changed_at=change_time,
-            changed_by=actor_id if actor_id is not None else db_task.assigned_to,
-            change_source='manual'
+            # cmd_809 R15: 操作者不明(actor_id=None)を担当者で埋めぬ(誤認防止。期日履歴と同流儀)
+            changed_by=actor_id,
+            change_source='score_retake' if retake_exempt_qc_fb else getattr(change_source, 'value', change_source)
         ))
+        # cmd_809 R08: ap になったら、その task の open な社内QCリテイクを同一取引の中で閉じる
+        if new_status_val == 'ap':
+            retake_lifecycle.close_internal_retakes_on_ap(db, db_task.id, actor_id)
+        # cmd_815 R09: 先方FB は client_ap で閉じる/deliver は client_ap を経た行のみ(RETAKE_CLOSE_CLIENT_FB・既定 off)
+        if new_status_val in ('client_ap', 'deliver'):
+            retake_lifecycle.close_client_retakes_on_task_status(db, db_task.id, new_status_val, actor_id)
 
         # ステータス遷移通知 (§1.4)
         try:
@@ -1007,6 +1049,8 @@ def update_task(
     # cmd_774: 担当者が変わったら専用スレッドへ新担当者を参加させる(旧担当者は外さぬ)。同一commitで確定。
     if db_task.assigned_to != original_assignee:
         ensure_users_in_task_dm_thread(db, db_task.id, [db_task.assigned_to], commit=False)
+        # cmd_815 R12: 既存リテイクの assigned_to を追随(環境変数フラグ・既定 off。同一 commit)
+        retake_lifecycle.follow_task_assignee(db, db_task.id, original_assignee, db_task.assigned_to)
 
     db.commit()
     # cmd_731 五: 旧い値が送られていたら監査行を残す。★本処理の commit 後に呼ぶ(失敗しても巻き戻らぬ)。

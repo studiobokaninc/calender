@@ -435,6 +435,7 @@ export interface RetakeTimecode {
   comment?: string | null;
   paint_image?: string | null; // ★★★ 追加: オーバーペイント base64 PNG または URL ★★★
   paint_mime?: string | null;  // ★★★ 追加: MIME 型 ('image/png' 等) ★★★
+  has_paint?: boolean;         // R05: 真ならバイト口 GET /api/retakes/timecodes/{id}/paint から取得
 }
 
 export interface Trouble {

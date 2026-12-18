@@ -47,8 +47,8 @@ class TaskStatus(str, enum.Enum):
     # 状態カテゴリ「対象外・待機」
     OMIT = "omit"
     WT = "wt"
-    # NOTE (task_status_redesign_v2): 有効ステータスは9種
-    #   wt / mk / wip / qc / qc_fb / ap / client_ap / deliver / omit
+    # NOTE (task_status_redesign_v2): 有効ステータスは10種
+    #   wt / mk / wip / qc / qc_fb / ap / client_ap / deliver / omit / completed
     # それ以外 (modeling/lookdev/caching/rig/facial/v1qc/ap_fb/dir_wt/dir_ap/dir_fb/fix)
     # は旧19体系のレガシー値。移行マイグレーション後は新規書き込みされないが、
     # 未移行レコードの ORM 読み込み互換のため Enum メンバーとしては残置する。
@@ -118,6 +118,8 @@ class User(Base):
     settings_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     google_linked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default="0")
     google_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # cmd_815 R13: 先方FB登録役の権(利用者単位・既定0=無し)。admin は列に関わらず登録できる
+    can_register_client_fb: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True, default=False, server_default="0")
 
 
 
@@ -608,6 +610,28 @@ class Retake(Base):
     updated_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
     status_changed_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
 
+    # --- cmd_809 R02: 会議室契約の追加列(全て NULL 可。既存行は NULL/既定値のまま温存) ---
+    # 実表への反映は db_auto_migrate.py (ALTER TABLE ADD COLUMN)。ALTER 側には REFERENCES を書かぬ。
+    client_request_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # 冪等の鍵: (source, client_request_id) で一意
+    source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, default="internal_qc", server_default="internal_qc")  # internal_qc | client_fb。既存行は internal_qc 扱い
+    client_fb_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)  # 先方FBの外部ID。一意にせぬ(索引のみ)
+    task_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)  # 素の整数(FK無し)
+    task_missing_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # 仮の名(asset_missing_reason と同流儀)
+    asset_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 素の整数(FK無し)
+    asset_missing_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    reference_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    attachments: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON文字列(NASパス参照の配列。本体は持たぬ)
+    received_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)  # 社内に届いた時刻(先方FBは Discord 投稿時刻)
+    thread_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    message_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    closed_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    closed_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    closed_reason: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # ap | successor | client_ap | manual
+    introduced_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 伝えた人(実在 id のみ・推して埋めぬ)
+    # cmd_815 R07: 受領(作業側が明示して返した時だけ書く。GET では付けぬ)
+    acknowledged_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    acknowledged_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 素の整数(FK無し)
+
     timecodes: Mapped[List["RetakeTimecode"]] = relationship("RetakeTimecode", back_populates="retake", cascade="all, delete-orphan")
 
 class RetakeTimecode(Base):
@@ -619,6 +643,16 @@ class RetakeTimecode(Base):
     comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     paint_image: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     paint_mime: Mapped[str] = mapped_column(String(50), default="image/png", nullable=False)
+    # cmd_809 R06: 行ごとの対応結果(全て NULL 可)。timecode は NOT NULL のまま「空文字を許す」(スキーマ検査のみ緩める)
+    resolution_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # resolved(対応済) | unresolved(未対応) | NULL(未記入=未対応扱い)
+    resolution_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    resolved_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+    @property
+    def has_paint(self) -> bool:
+        """cmd_809 R05: 一覧は本体を載せず has_paint と取得先のみ(Step A では本体も残す)"""
+        return bool(self.paint_image)
 
     retake: Mapped["Retake"] = relationship("Retake", back_populates="timecodes")
 

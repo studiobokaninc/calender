@@ -386,6 +386,11 @@ export const shotsApi = {
     const response = await api.get('/api/retakes', { params })
     return response.data
   },
+  // R05: ペイント画像はバイト口から取る(一覧に本体は載せない)。認証ヘッダ付きで blob 取得
+  getRetakeTimecodePaint: async (tcId: number): Promise<Blob> => {
+    const response = await api.get(`/api/retakes/timecodes/${tcId}/paint`, { responseType: 'blob' })
+    return response.data
+  },
   getTroubles: async (params?: { shot_id?: number; project_id?: number; status?: string }) => {
     const response = await api.get('/api/troubles', { params })
     return response.data

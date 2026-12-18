@@ -5,11 +5,14 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query, Background
 from sqlalchemy.orm import Session
 
 from .. import crud, models, schemas, security, status_transitions
+from ..crud import tasks as crud_tasks
 from ..database import get_db
 from ..services.audit_service import record_event
 
 
-def _raise_transition_error(exc: status_transitions.TransitionError):
+def _raise_transition_error(exc: status_transitions.TransitionError, db: Optional[Session] = None, route: str = "tasks_api"):
+    if db is not None:
+        crud_tasks.audit_transition_rejected(db, exc, route)  # cmd_809 R16
     body = dict(exc.body)
     http_status_code = body.pop("http_status", 409)
     raise HTTPException(status_code=http_status_code, detail=body)
@@ -182,7 +185,7 @@ async def update_task_endpoint(
     try:
         updated_task = crud.update_task(db=db, db_task=db_task, task_in=task_data, actor_id=current_user.id)
     except status_transitions.TransitionError as exc:
-        _raise_transition_error(exc)
+        _raise_transition_error(exc, db, "tasks_update")
     record_event(db, "task.update", actor_uid=current_user.id,
                  target_type="task", target_id=task_id)
 
@@ -215,7 +218,7 @@ async def bulk_update_tasks_endpoint(
     try:
         updated = crud.bulk_update_tasks(db=db, task_ids=payload.task_ids, updates=updates, actor_id=current_user.id)
     except status_transitions.TransitionError as exc:
-        _raise_transition_error(exc)
+        _raise_transition_error(exc, db, "tasks_bulk_update")
     
     from app.services.google_sync import auto_sync_task_bg
     for tid in payload.task_ids:

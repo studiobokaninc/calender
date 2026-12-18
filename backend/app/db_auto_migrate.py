@@ -127,6 +127,13 @@ def check_and_migrate_db():
             conn.commit()
             print("furiganaカラムを追加しました。")
 
+        if 'can_register_client_fb' not in user_columns:
+            # cmd_815 R13: 先方FB登録役の権(ALTER ADD COLUMN のみ・定数 DEFAULT 0・FK無し・既存行は 0 になる)
+            print("can_register_client_fb カラムが見つかりません。追加しています...")
+            cursor.execute("ALTER TABLE users ADD COLUMN can_register_client_fb INTEGER DEFAULT 0")
+            conn.commit()
+            print("can_register_client_fb カラムを追加しました。")
+
         if 'language' not in user_columns:
             print("languageカラムが見つかりません。追加しています...")
             cursor.execute("ALTER TABLE users ADD COLUMN language VARCHAR(50)")
@@ -384,6 +391,57 @@ def check_and_migrate_db():
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_retakes_status_changed_by ON retakes(status_changed_by)")
                 conn.commit()
                 print("retakes: status_changed_by カラムを追加しました。")
+
+        # cmd_809 R02: retakes 契約列の追加(ALTER TABLE ADD COLUMN のみ・NULL可・FKは書かぬ・既存行は温存)
+        if retake_cols:
+            retake_contract_cols = [
+                ("client_request_id", "VARCHAR(255)"),
+                ("source", "VARCHAR(50) DEFAULT 'internal_qc'"),
+                ("client_fb_ref", "VARCHAR(255)"),
+                ("task_id", "INTEGER"),
+                ("task_missing_reason", "VARCHAR(255)"),
+                ("asset_id", "INTEGER"),
+                ("asset_missing_reason", "VARCHAR(255)"),
+                ("reference_url", "TEXT"),
+                ("attachments", "TEXT"),
+                ("received_at", "DATETIME"),
+                ("thread_id", "VARCHAR(64)"),
+                ("message_id", "VARCHAR(64)"),
+                ("closed_at", "DATETIME"),
+                ("closed_by", "INTEGER"),
+                ("closed_reason", "VARCHAR(50)"),
+                ("introduced_by", "INTEGER"),
+                ("acknowledged_at", "DATETIME"),  # cmd_815 R07
+                ("acknowledged_by", "INTEGER"),   # cmd_815 R07
+            ]
+            cursor.execute("PRAGMA table_info(retakes)")
+            existing_retake_cols = {row[1] for row in cursor.fetchall()}
+            for col_name, col_def in retake_contract_cols:
+                if col_name not in existing_retake_cols:
+                    print(f"retakes: {col_name} カラムが見つかりません。追加しています...")
+                    cursor.execute(f"ALTER TABLE retakes ADD COLUMN {col_name} {col_def}")
+                    conn.commit()
+                    print(f"retakes: {col_name} カラムを追加しました。")
+            # 冪等の鍵。SQLite の一意索引は NULL を複数許すので既存行(NULL)は壊れない
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_retakes_source_client_request ON retakes(source, client_request_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS ix_retakes_client_fb_ref ON retakes(client_fb_ref)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS ix_retakes_task_id ON retakes(task_id)")
+            conn.commit()
+
+        # cmd_809 R06: retake_timecodes の行ごとの対応結果列(ALTER ADD COLUMN のみ・NULL可・FKなし)
+        cursor.execute("PRAGMA table_info(retake_timecodes)")
+        rtc_cols = {row[1] for row in cursor.fetchall()}
+        if rtc_cols:
+            for col_name, col_def in [
+                ("resolution_status", "VARCHAR(20)"),
+                ("resolution_reason", "TEXT"),
+                ("resolved_at", "DATETIME"),
+                ("resolved_by", "INTEGER"),
+            ]:
+                if col_name not in rtc_cols:
+                    print(f"retake_timecodes: {col_name} カラムを追加しています...")
+                    cursor.execute(f"ALTER TABLE retake_timecodes ADD COLUMN {col_name} {col_def}")
+                    conn.commit()
 
         # --- Score Related Tables ---
         

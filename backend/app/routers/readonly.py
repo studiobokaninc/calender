@@ -7,7 +7,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from .. import models, schemas
+from .. import models, schemas, retake_lifecycle
 from ..crud import meetings as crud_meetings
 from ..crud.events import collect_with_recurrence
 from ..recurrence import RecurrenceError, sort_key_desc
@@ -377,16 +377,23 @@ def list_readonly_retakes(
     offset: int = Query(default=0, ge=0),
     cursor: Optional[str] = Query(default=None, description="続きから取る頁送り。1回目は start、以降は直前の応答の next_cursor をそのまま指定(offset とは併用不可)。この指定時の並びは id 降順"),
     shot_id: Optional[int] = Query(default=None),
+    project_id: Optional[int] = Query(default=None, description="cmd_809 R11: 案件単位で絞る(カットの所属で判定)"),
     status: Optional[str] = Query(default=None),
+    unacknowledged_days: Optional[int] = Query(default=None, ge=0, description="cmd_815 R07: 未受領(closed でない)のまま N 日以上経ったものだけ"),
     _: None = Depends(verify_readonly_token),
     db: Session = Depends(get_db),
 ):
     q = db.query(models.Retake)
+    if unacknowledged_days is not None:
+        q = q.filter(*retake_lifecycle.unacknowledged_filter(unacknowledged_days))
     if shot_id is not None:
         q = q.filter(models.Retake.shot_id == shot_id)
+    if project_id is not None:
+        q = q.filter(models.Retake.shot_id.in_(db.query(models.Shot.id).filter(models.Shot.project_id == project_id)))
     if status is not None:
         q = q.filter(models.Retake.status == status)
     total, rows, next_cursor = page_rows(q, models.Retake.id, [models.Retake.created_at.desc(), models.Retake.id.desc()], limit, offset, cursor)
+    retake_lifecycle.attach_derived(db, rows)
     items = [schemas.ReadonlyRetake.from_orm(r) for r in rows]
     return schemas.ReadonlyListResponse(total=total, limit=limit, offset=offset, items=items, next_cursor=next_cursor)
 
@@ -400,6 +407,7 @@ def get_readonly_retake(
     row = db.query(models.Retake).filter(models.Retake.id == retake_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="Retake not found")
+    retake_lifecycle.attach_derived(db, [row])
     return schemas.ReadonlyRetake.from_orm(row)
 
 

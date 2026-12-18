@@ -1274,6 +1274,8 @@ def update_task(
                 change_source=models.TaskChangeSource.MCP
             )
         except status_transitions.TransitionError as exc:
+            from .crud.tasks import audit_transition_rejected as _audit_rej
+            _audit_rej(db, exc, "mcp_update_task")  # cmd_809 R16
             body = dict(exc.body)
             body.pop("http_status", None)
             return body

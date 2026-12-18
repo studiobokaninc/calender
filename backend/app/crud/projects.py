@@ -100,6 +100,9 @@ def complete_tasks_for_project(db: Session, project_id: int, changed_by: Optiona
             changed_at=now,
             changed_by=changed_by if changed_by is not None else task.assigned_to
         ))
+        db.flush()
+        from .. import retake_lifecycle
+        retake_lifecycle.close_client_retakes_on_task_status(db, task.id, "deliver", changed_by)  # cmd_815 R09(フラグ既定 off)
         count += 1
 
     db.commit()

@@ -39,6 +39,7 @@ def create_project(db: Session, project: schemas.ProjectCreate) -> models.Projec
         end_date=_parse_datetime(project.end_date),
         color=project.color,
         client_ref=project.client_ref,
+        phase=project.phase,
     )
     db.add(db_project)
     db.commit()

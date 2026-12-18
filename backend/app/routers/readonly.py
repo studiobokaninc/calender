@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Optional
 
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from .. import models, schemas, retake_lifecycle
@@ -13,7 +13,8 @@ from ..crud.events import collect_with_recurrence
 from ..recurrence import RecurrenceError, sort_key_desc
 from ..database import get_db
 from ..readonly_paging import page_rows
-from ..security import verify_readonly_token
+from ..security import verify_readonly_token, verify_token
+from .. import project_timeline
 
 logger = logging.getLogger(__name__)
 
@@ -582,3 +583,69 @@ def get_onschedule_stats(
     # ソートして決定論的に返す
     results.sort(key=lambda x: (x["assignee_name"] or "", x["type"] or ""))
     return results
+
+
+# ---- cmd_817 ⑥: 案件ごとの時系列(読取専用・新表なし・既存の口は不変) ----
+
+async def _timeline_viewer(
+    x_readonly_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_actor_user_id: Optional[int] = Header(None),
+    db: Session = Depends(get_db),
+) -> Optional[models.User]:
+    """認可は他の readonly 口と同じ(専用トークンか通常の認証)。閲覧の絞り(VIEW_MEMBERSHIP_ENFORCE)に使う『見る人』を返す:
+    ・JWT/CLI の通常認証 → その利用者(X-Actor-User-Id の扱いは verify_token に従う)。
+    ・専用 readonly トークン → 本人の識別が無いゆえ None=絞らぬ(他の readonly 口と同じ)。ただし X-Actor-User-Id を添えれば、その利用者として絞る。"""
+    await verify_readonly_token(x_readonly_token=x_readonly_token, authorization=authorization, x_actor_user_id=x_actor_user_id, db=db)
+    bearer = authorization.split("Bearer ", 1)[1].strip() if authorization and authorization.startswith("Bearer ") else None
+    svc = os.getenv("SCORE_READONLY_TOKEN")
+    cand = x_readonly_token or bearer
+    if svc and cand and cand == svc:
+        if x_actor_user_id is None:
+            return None
+        u = db.query(models.User).filter(models.User.id == x_actor_user_id).first()
+        if u is None:
+            raise HTTPException(status_code=422, detail="X-Actor-User-Id の利用者が存在しません")
+        return u
+    return await verify_token(bearer, db, x_actor_user_id)
+
+
+@router.get("/projects/{project_id}/timeline")
+def get_project_timeline(
+    project_id: int,
+    types: Optional[str] = Query(default=None, description="カンマ区切りで種類を絞る(project_timeline.TIMELINE_TYPES)。省略=全種"),
+    since: Optional[str] = Query(default=None, description="この時刻以後(ISO8601)"),
+    until: Optional[str] = Query(default=None, description="この時刻より前(ISO8601)"),
+    order: str = Query(default="desc", pattern="^(asc|desc)$", description="desc=新しい順(既定)/asc=古い順"),
+    limit: int = Query(default=100, ge=1, le=500),
+    cursor: Optional[str] = Query(default=None, description="続きから。直前の応答の next_cursor をそのまま指定"),
+    include_future: bool = Query(default=False, description="未来の予定(events)も含める。既定は今まで"),
+    legend: bool = Query(default=False, description="種類の説明と『載らぬ物』の一覧を応答に付ける"),
+    viewer: Optional[models.User] = Depends(_timeline_viewer),
+    db: Session = Depends(get_db),
+):
+    """案件の時系列を一本で返す(読むだけ)。閲覧の絞りは VIEW_MEMBERSHIP_ENFORCE=1 の時、通常認証の利用者(admin 以外)が
+    所属外の案件を名指せば 403。合意記録の行は CONSENSUS_VIEW_PARTIES_ONLY=1 でも絞る(見る人が分かる時)。"""
+    if db.query(models.Project.id).filter(models.Project.id == project_id).first() is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    from .score import _require_project_member
+    from . import consensus as _consensus
+    consensus_filter = None
+    if viewer is not None:
+        _require_project_member(db, viewer, project_id)  # フラグ on の時のみ効く(既定 off=今の挙動)
+        consensus_filter = _consensus._visible_clause(db, viewer)
+    wanted = None
+    if types:
+        wanted = [t.strip() for t in types.split(",") if t.strip()]
+        bad = [t for t in wanted if t not in project_timeline.TIMELINE_TYPES]
+        if bad:
+            raise HTTPException(status_code=400, detail=f"未知の種類: {bad}。有効: {sorted(project_timeline.TIMELINE_TYPES)}")
+    from ..timezone import now_jst_naive
+    items, trunc = project_timeline.collect_items(
+        db, project_id, wanted, _parse_updated_since(since), _parse_updated_since(until), include_future, now_jst_naive(), consensus_filter)
+    out = project_timeline.build_timeline(items, trunc, order, limit, cursor)
+    out["project_id"] = project_id
+    if legend:
+        out["types"] = project_timeline.TIMELINE_TYPES
+        out["not_in_timeline"] = project_timeline.NOT_IN_TIMELINE
+    return out

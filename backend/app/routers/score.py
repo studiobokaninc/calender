@@ -379,6 +379,7 @@ def create_retake(
         thread_id=retake_in.thread_id,
         message_id=retake_in.message_id,
         introduced_by=retake_in.introduced_by,
+        qc_url=retake_in.qc_url, video_url=retake_in.video_url, thumbnail_url=retake_in.thumbnail_url,  # cmd_817 ⑦
     )
     db.add(db_retake)
     db.flush()
@@ -439,7 +440,7 @@ def update_retake_refs(
     if not (current_user.role == "admin" or db_retake.created_by in (actor_id, current_user.id)):
         raise HTTPException(status_code=403, detail="このリテイクの参照を更新する権限がありません")
     data = refs_in.model_dump(exclude_unset=True)
-    for k in ("thread_id", "message_id"):
+    for k in ("thread_id", "message_id", "qc_url", "video_url", "thumbnail_url"):
         if k in data:
             setattr(db_retake, k, data[k])
     db_retake.updated_at = now_jst_naive()

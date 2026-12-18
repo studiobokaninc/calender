@@ -55,6 +55,13 @@ def check_and_migrate_db():
             conn.commit()
             print("client_refカラムを追加しました。")
 
+        # cmd_817 R50: フェーズの印(追加のみ・既存行は NULL)
+        if 'phase' not in project_columns:
+            print("phaseカラムが見つかりません。追加しています...")
+            cursor.execute("ALTER TABLE projects ADD COLUMN phase VARCHAR(50)")
+            conn.commit()
+            print("phaseカラムを追加しました。")
+
         # notesテーブルの既存のカラムを確認
         cursor.execute("PRAGMA table_info(notes)")
         note_columns = [row[1] for row in cursor.fetchall()]
@@ -413,6 +420,9 @@ def check_and_migrate_db():
                 ("introduced_by", "INTEGER"),
                 ("acknowledged_at", "DATETIME"),  # cmd_815 R07
                 ("acknowledged_by", "INTEGER"),   # cmd_815 R07
+                ("qc_url", "TEXT"),               # cmd_817 ⑦ 1FB=1カード
+                ("video_url", "TEXT"),            # cmd_817 ⑦
+                ("thumbnail_url", "TEXT"),        # cmd_817 ⑦
             ]
             cursor.execute("PRAGMA table_info(retakes)")
             existing_retake_cols = {row[1] for row in cursor.fetchall()}
@@ -844,6 +854,69 @@ def check_and_migrate_db():
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_reference_materials_shot ON reference_materials(shot_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_reference_materials_task ON reference_materials(task_id)")
+
+        # cmd_816 ②: 合意の記録(新表のみ・既存表/行は不変。FK は新表内の履歴→記録のみ)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS consensus_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                project_id INTEGER,
+                task_id INTEGER,
+                from_user_id INTEGER,
+                to_user_id INTEGER,
+                status VARCHAR(20) NOT NULL DEFAULT 'proposed',
+                condition_text TEXT,
+                proposed_at DATETIME,
+                responded_at DATETIME,
+                recorded_by INTEGER,
+                source VARCHAR(50),
+                client_request_id VARCHAR(255),
+                source_ref VARCHAR(255),
+                created_at DATETIME,
+                updated_at DATETIME,
+                kind VARCHAR(50),
+                response_due_at DATETIME,
+                from_label VARCHAR(100),
+                approved_by INTEGER,
+                approved_at DATETIME,
+                confirmed_by INTEGER,
+                confirmed_at DATETIME
+            )
+        """)
+        # cmd_817: 816 で先に作られた表への列追加(追加のみ・既存行は NULL・FK なし)
+        cursor.execute("PRAGMA table_info(consensus_records)")
+        _cr_cols = {row[1] for row in cursor.fetchall()}
+        for _col, _ddl in (
+            ("kind", "VARCHAR(50)"), ("response_due_at", "DATETIME"), ("from_label", "VARCHAR(100)"),
+            ("approved_by", "INTEGER"), ("approved_at", "DATETIME"),
+            ("confirmed_by", "INTEGER"), ("confirmed_at", "DATETIME"),
+        ):
+            if _col not in _cr_cols:
+                cursor.execute(f"ALTER TABLE consensus_records ADD COLUMN {_col} {_ddl}")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_records_kind ON consensus_records(kind)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_records_project_id ON consensus_records(project_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_records_task_id ON consensus_records(task_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_records_from_user_id ON consensus_records(from_user_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_records_to_user_id ON consensus_records(to_user_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_records_status ON consensus_records(status)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_records_recorded_by ON consensus_records(recorded_by)")
+        cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_consensus_source_client_request ON consensus_records(source, client_request_id)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS consensus_record_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id INTEGER NOT NULL,
+                from_status VARCHAR(20),
+                to_status VARCHAR(20) NOT NULL,
+                condition_text TEXT,
+                note TEXT,
+                changed_at DATETIME,
+                changed_by INTEGER,
+                change_source VARCHAR(50),
+                FOREIGN KEY(record_id) REFERENCES consensus_records(id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_record_history_record_id ON consensus_record_history(record_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_record_history_changed_at ON consensus_record_history(changed_at)")
 
         conn.commit()
         print("Score 関連テーブルの確認・作成を完了しました。")

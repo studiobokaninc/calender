@@ -56,6 +56,8 @@ from .routers import (
     ai_import as ai_import_router,
     prediction as prediction_router,
     audit as audit_router,
+    consensus as consensus_router,
+    morning_digest as morning_digest_router,
 )
 print("Main: ルーター読み込み完了")
 
@@ -297,6 +299,8 @@ app.include_router(prediction_router.router, prefix="/api")  # /api/ai/stats, /a
 app.include_router(holidays_router.router)
 app.include_router(meetings_router.api_router)
 app.include_router(audit_router.router, prefix="/api")
+app.include_router(consensus_router.router)  # cmd_816 ②: /api/consensus-records
+app.include_router(morning_digest_router.router)  # cmd_816 R47: /api/morning-digest (読取専用)
 
 app.include_router(chat_router.router, tags=["Chat"])
 app.include_router(meetings_router.router, tags=["Meetings"])

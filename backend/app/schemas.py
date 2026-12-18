@@ -1,6 +1,6 @@
 import os
 import logging
-from pydantic import BaseModel, Field, EmailStr, PrivateAttr, validator, root_validator, computed_field, model_validator
+from pydantic import BaseModel, Field, EmailStr, PrivateAttr, validator, root_validator, computed_field, model_validator, field_validator
 from typing import Optional, List, Dict, Any, ForwardRef, Literal
 from datetime import datetime, date, timezone
 from . import models # models をインポート
@@ -324,6 +324,16 @@ class ProjectBase(BaseModel):
     end_date: Optional[datetime] = None   # endDate -> end_date
     color: Optional[str] = None
     client_ref: Optional[str] = None
+    phase: Optional[str] = None  # cmd_817 R50: フェーズの印(自由記述の短い語・50字まで・空は未設定)
+
+    @validator('phase')
+    def _normalize_phase(cls, v):
+        if v is None:
+            return None
+        v = v.strip()
+        if len(v) > 50:
+            raise ValueError('phase は50字以内')
+        return v or None
 
 class ProjectCreate(ProjectBase):
     pass
@@ -1034,6 +1044,20 @@ def _retake_row_has_content(tc) -> bool:
     return bool((tcode or "").strip() or (cmt or "").strip() or paint)
 
 
+def _check_card_url(v):
+    """cmd_817 ⑦: カードの直リンク欄は http(s) のみ(javascript: 等を画面・カードへ流さぬ)・2000字まで。空は未設定。"""
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return None
+    if len(v) > 2000:
+        raise ValueError("URL は2000字までです")
+    if not (v.startswith("http://") or v.startswith("https://")):
+        raise ValueError("URL は http:// か https:// で始まる直リンクのみ受け付けます")
+    return v
+
+
 class RetakeCreate(RetakeBase):
     # cmd_815 R22/R35: shot_id は受け口で任意に受け、RETAKE_SHOT_FROM_TASK が on(既定)の時 task の shot から補う。
     # フラグを明示的に off(0/false/off/no)にした時は従前どおり shot_id 必須(欠ければ 422)。
@@ -1049,12 +1073,20 @@ class RetakeCreate(RetakeBase):
     asset_missing_reason: Optional[str] = Field(None, max_length=255)
     reference_url: Optional[str] = None
     attachments: Optional[List[str]] = Field(None, max_length=50)  # NAS パス等の参照のみ。本体は持たぬ
+    qc_url: Optional[str] = None          # cmd_817 ⑦: Score QC の直リンク
+    video_url: Optional[str] = None       # cmd_817 ⑦: MP4 の直リンク
+    thumbnail_url: Optional[str] = None   # cmd_817 ⑦: この FB の個別サムネ
     received_at: Optional[datetime] = None
     thread_id: Optional[str] = Field(None, max_length=64)
     message_id: Optional[str] = Field(None, max_length=64)
     introduced_by: Optional[int] = None
     # 別名で受けた名の控え(値は入れぬ)。送り手からは受け付けぬ(validator が先に捨てる)。
     alias_used: List[str] = Field(default_factory=list, exclude=True)
+
+    @field_validator("qc_url", "video_url", "thumbnail_url")
+    @classmethod
+    def _card_urls(cls, v):
+        return _check_card_url(v)
 
     @model_validator(mode="before")
     @classmethod
@@ -1153,6 +1185,9 @@ class Retake(RetakeBase):
     introduced_by: Optional[int] = None
     acknowledged_at: Optional[datetime] = None  # cmd_815 R07
     acknowledged_by: Optional[int] = None
+    qc_url: Optional[str] = None  # cmd_817 ⑦
+    video_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
     timecodes: List[RetakeTimecode] = []
     stage: Optional[str] = None  # cmd_809 R11: 読む時に導出(列に持たぬ)
     unacknowledged_days: Optional[int] = None  # cmd_815 R07: 未受領の経過日数(導出。受領済み・closed は None)
@@ -1172,6 +1207,14 @@ class RetakeTimecodeResolutionUpdate(BaseModel):
 class RetakeRefsUpdate(BaseModel):
     thread_id: Optional[str] = Field(None, max_length=64)
     message_id: Optional[str] = Field(None, max_length=64)
+    qc_url: Optional[str] = None          # cmd_817 ⑦(送った物だけ直す・null で消す)
+    video_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+
+    @field_validator("qc_url", "video_url", "thumbnail_url")
+    @classmethod
+    def _card_urls(cls, v):
+        return _check_card_url(v)
 
 class RetakeStatusUpdate(BaseModel):
     status: Literal["open", "in_progress", "closed"]
@@ -1772,6 +1815,9 @@ class ReadonlyRetake(BaseModel):
     introduced_by: Optional[int] = None
     acknowledged_at: Optional[datetime] = None  # cmd_815 R07
     acknowledged_by: Optional[int] = None
+    qc_url: Optional[str] = None  # cmd_817 ⑦
+    video_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
     timecodes: List[ReadonlyRetakeTimecode] = []
     stage: Optional[str] = None
     unacknowledged_days: Optional[int] = None  # cmd_815 R07

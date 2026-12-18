@@ -140,6 +140,7 @@ class Project(Base):
     created_at: Mapped[Optional[datetime]] = mapped_column()
     updated_at: Mapped[Optional[datetime]] = mapped_column()
     client_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, unique=True, index=True)
+    phase: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # cmd_817 R50: フェーズの印(自由記述の短い語・語彙は固定せぬ・未設定=NULL)
 
 class TaskChangeSource(str, enum.Enum):
     MANUAL = "manual"
@@ -631,6 +632,10 @@ class Retake(Base):
     # cmd_815 R07: 受領(作業側が明示して返した時だけ書く。GET では付けぬ)
     acknowledged_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
     acknowledged_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 素の整数(FK無し)
+    # cmd_817 ⑦: 1 FB=1 カードの直リンク2種+個別サムネ(任意・http(s) のみ・既存行は NULL。reference_url は従前の1本のまま)
+    qc_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)         # Score の QC の直リンク
+    video_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)      # MP4 の直リンク
+    thumbnail_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # この FB の個別サムネ(shot.thumbnail_url はカット単位で別)
 
     timecodes: Mapped[List["RetakeTimecode"]] = relationship("RetakeTimecode", back_populates="retake", cascade="all, delete-orphan")
 
@@ -855,3 +860,59 @@ class AiInsight(Base):
     generated_at = Column(DateTime, default=now_jst_naive, nullable=False)
     insights_json = Column(Text, nullable=False)
     stats_summary_json = Column(Text, nullable=True)
+
+class ConsensusRecord(Base):
+    """cmd_816 ②: 合意の記録(誰が誰へ・何の件・過程の状態・条件・日時・記録者)。
+    task / assigned_to には触れぬ追加の表。task・user への参照は素の整数(FK無し・既存行/削除に依存せぬ)。
+    状態: proposed(打診中) / conditional(条件付き) / accepted(承諾) / declined(辞退) / withdrawn(取り下げ) / confirmed(確定・cmd_817)。"""
+    __tablename__ = "consensus_records"
+    __table_args__ = (
+        UniqueConstraint('source', 'client_request_id', name='uq_consensus_source_client_request'),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    subject: Mapped[str] = mapped_column(Text)  # 何の件(自由記述)
+    project_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    task_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    from_user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)  # 誰が(打診・依頼する側)
+    to_user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)    # 誰へ(打診される側)
+    status: Mapped[str] = mapped_column(String(20), default="proposed", index=True)
+    condition_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # 条件の文言(条件付きの時)
+    proposed_at: Mapped[datetime] = mapped_column(default=now_jst_naive)         # 打診した日時
+    responded_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)      # 直近の回答(承諾/条件付き/辞退)の日時
+    recorded_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)  # 記録者(実在の利用者 id)
+    source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, default="manual")  # manual | casper | …(呼び手の名乗り)
+    client_request_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # 冪等の鍵: (source, client_request_id) で一意
+    source_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # 出典の参照(会議室の発言 id 等・自由記述)
+    created_at: Mapped[datetime] = mapped_column(default=now_jst_naive)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    # cmd_817: 打診の種別・回答の期限・名義・PM の承認の印・確定の印(いずれも後付けの列・既存行は NULL)
+    kind: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True)  # 打診の種別(当面 assignment=担当の打診・拡張可の短い語)
+    response_due_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)          # 回答の期限
+    from_label: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)       # 打診の名義(例 "Casper")・利用者行を持たぬ名義用
+    approved_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)          # PM の承認(誰が)
+    approved_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)              # PM の承認(いつ)
+    confirmed_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)         # 確定の一押し(誰が)
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)             # 確定の一押し(いつ)
+
+    history: Mapped[List["ConsensusRecordHistory"]] = relationship(
+        "ConsensusRecordHistory", back_populates="record", cascade="all, delete-orphan",
+        order_by="ConsensusRecordHistory.id",
+    )
+
+
+class ConsensusRecordHistory(Base):
+    """cmd_816 ②: 合意の過程の履歴(いつ・誰が・どう動かしたか)。追記のみ。"""
+    __tablename__ = "consensus_record_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    record_id: Mapped[int] = mapped_column(ForeignKey("consensus_records.id", ondelete="CASCADE"), index=True)
+    from_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # 作成時は NULL
+    to_status: Mapped[str] = mapped_column(String(20))
+    condition_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # その時点の条件の文言
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    changed_at: Mapped[datetime] = mapped_column(default=now_jst_naive, index=True)
+    changed_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 動かした人(実在の利用者 id)
+    change_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    record: Mapped["ConsensusRecord"] = relationship("ConsensusRecord", back_populates="history")

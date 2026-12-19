@@ -57,6 +57,9 @@ from .routers import (
     prediction as prediction_router,
     audit as audit_router,
     consensus as consensus_router,
+    project_posts as project_posts_router,
+    project_rooms as project_rooms_router,
+    decisions as decisions_router,
     morning_digest as morning_digest_router,
 )
 print("Main: ルーター読み込み完了")
@@ -300,6 +303,10 @@ app.include_router(holidays_router.router)
 app.include_router(meetings_router.api_router)
 app.include_router(audit_router.router, prefix="/api")
 app.include_router(consensus_router.router)  # cmd_816 ②: /api/consensus-records
+app.include_router(project_posts_router.router)  # cmd_818 ①②: /api/project-posts(案件単位の人の投稿・shot に紐付かぬ FB)
+app.include_router(decisions_router.router)  # cmd_820 (e): POST /api/decisions(旗 DECISION_INGEST_ENABLED 既定 off=404)
+app.include_router(project_rooms_router.router)  # cmd_820 (a): /api/project-rooms(案件と外部の部屋の対応・所在のみ)
+app.include_router(project_rooms_router.readonly_router)  # cmd_820 (a): /api/readonly/projects/{id}/rooms・/api/readonly/project-rooms
 app.include_router(morning_digest_router.router)  # cmd_816 R47: /api/morning-digest (読取専用)
 
 app.include_router(chat_router.router, tags=["Chat"])

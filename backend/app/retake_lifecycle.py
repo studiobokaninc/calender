@@ -169,8 +169,14 @@ def attach_derived(db: Session, retakes: Iterable[models.Retake]) -> None:
             raw = st.value if hasattr(st, "value") else st
             status_by_task[tid] = schemas.canonicalize_task_status(raw) if raw is not None else None
             assignee_by_task[tid] = asg
+    # cmd_818 ⑦: カット名(shot_code)を shot_id から導出して載せる(列は増やさぬ・読む時だけ)。一括で引く。
+    shot_ids = {r.shot_id for r in retakes if r.shot_id}
+    code_by_shot = {}
+    if shot_ids:
+        code_by_shot = dict(db.query(models.Shot.id, models.Shot.shot_code).filter(models.Shot.id.in_(shot_ids)).all())
     now = now_jst_naive()
     for r in retakes:
+        r.shot_code = code_by_shot.get(r.shot_id)
         r.stage = derive_stage(r, status_by_task.get(r.task_id))
         r.unresolved_rows = unresolved_rows(r)
         r.unacknowledged_days = unacknowledged_days(r, now)

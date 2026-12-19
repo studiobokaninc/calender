@@ -682,7 +682,9 @@ def send_message(
 
         from app.utils.webhook_sender import send_webhook_in_thread
         try:
+            from app.utils.webhook_sender import dm_task_context
             send_webhook_in_thread("dm_thread.new_message", {
+                **dm_task_context(db, db_dm.thread_id),   # cmd_818 ⑤
                 "thread_id": db_dm.thread_id,
                 "message_id": db_dm.id,
                 "sender_id": db_dm.sender_id,
@@ -756,7 +758,7 @@ def create_project(
             end_date=datetime.date.fromisoformat(end_date) if end_date else None,
             client_ref=client_ref or None
         )
-        created_project = crud.create_project(db=db, project=project_data)
+        created_project = crud.create_project(db=db, project=project_data, source="mcp")
 
         from app.services.meeting_scanner import create_project_folder
         try:

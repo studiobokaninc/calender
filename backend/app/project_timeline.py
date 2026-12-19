@@ -19,6 +19,7 @@ TIMELINE_TYPES: Dict[str, str] = {
     "task_created": "tasks.created_at(task が案件に入った時)",
     "task_status": "task_status_history(状態の変更・誰が・経路)",
     "task_due_change": "task_due_date_history(期日の変更 旧→新)",
+    "task_assignee_change": "task_assignee_history(cmd_820: 担当の変更 旧→新・id のみ。履歴は表ができて以後の変更のみ=それ以前は task_created の担当の一点)",
     "meeting": "meetings.date(議事録・案件の欄あり)",
     "decision": "decisions.date(決定事項。案件は project_id→無ければ会議・task・shot の順で補う)",
     "retake_created": "retakes.created_at(shot 経由で案件へ)",
@@ -30,13 +31,15 @@ TIMELINE_TYPES: Dict[str, str] = {
     "change_request": "change_requests.created_at(期限延長等の依頼・shot/task 経由)",
     "trouble": "troubles.created_at(トラブル・shot 経由)",
     "note": "notes.created_at(案件のノート。題のみ・本文は載せぬ)",
+    "project_post": "project_posts.created_at(cmd_818: 案件単位の人の投稿・shot に紐付かぬ FB。閲覧は合意記録と同じ絞り・題=本文の先頭120字)",
+    "task_dm": "direct_messages(cmd_818 ④: task 専用 DM スレッドの発言。旗 TIMELINE_TASK_DM=1 の時のみ・既定 off。見えるのは当該スレッドの当事者のみ・task の印つき)",
     "event": "events.start_time(予定。既定では未来の予定は除く=include_future)",
 }
 
 # 載らぬ物: 理由と、足すなら何が要るか
 NOT_IN_TIMELINE: List[Dict[str, str]] = [
-    {"what": "task の DM スレッドの発言(DirectMessage / TaskDmThread)", "why": "私的な会話で、案件の欄を持たず task_id⇄thread_id の対応表のみ。本文は読取口にも出していない",
-     "to_add": "公開してよい発言の範囲の裁定(殿)+案件・発言の紐づけ。載せるなら本文でなく『発言があった』事実のみが無難"},
+    {"what": "task の DM スレッドの発言(DirectMessage / TaskDmThread)", "why": "私的な会話ゆえ既定では載せぬ(旗 TIMELINE_TASK_DM=1 で type=task_dm として載る・見えるのは当該スレッドの当事者のみ・切り替え時刻 TIMELINE_TASK_DM_SINCE 以降のみ)",
+     "to_add": "旗を立てる裁定(殿・陣をまたぐ)。過去分は TIMELINE_TASK_DM_SINCE を空にして全期間にもできる"},
     {"what": "shot 単位のチャット(UserMessage)", "why": "shot 止まりで案件へは shot 経由。channel_id のみの発言は案件に届かぬ。本文の取り扱いが未裁定",
      "to_add": "channel と案件の対応、本文を載せるかの裁定"},
     {"what": "Score 側の作業・Casper の承認カード・朝のまとめ", "why": "Calendar の外(他陣の記録)", "to_add": "先方が Calendar の受け口(リテイク・合意記録等)へ書く"},
@@ -44,7 +47,8 @@ NOT_IN_TIMELINE: List[Dict[str, str]] = [
     {"what": "口頭・Discord 上の判断(誰にも記録されぬ事)", "why": "どの表にも書かれていない", "to_add": "人が書くスレッド(置き場の裁定待ち)。合意記録の source_ref に発言 id を残す口は既にある"},
     {"what": "状態履歴の欠け(履歴の行が無い task)", "why": "履歴は状態変更の時に刻まれる。無い task は task_created の一点のみ(先の 42% は未完了 task での数・案件別は未算)", "to_add": "履歴の遡及補完は不可(事実が無い)。今後の欠けは書き込み側の確認"},
     {"what": "案件・task の説明文や項目の編集履歴", "why": "更新の履歴表が無い(updated_at のみ)", "to_add": "変更履歴表(新表・db_auto_migrate)"},
-    {"what": "担当(assigned_to)の変更履歴", "why": "task の担当の変更を残す表が無い(状態・期日のみ)", "to_add": "担当変更の履歴表、または監査行(audit_logs)の案件別読み出し"},
+    {"what": "担当(assigned_to)の変更履歴(履歴表ができる前の分)", "why": "履歴は task_assignee_history の最初の行の時刻より後のみ(それ以前は task_created の担当の一点・遡及は不可=事実が無い)。以後の変更は type=task_assignee_change で載る",
+     "to_add": "(解消済・以前の分は補えぬ)。最初の履歴の時刻は legend=true の assignee_history_since"},
     {"what": "案件のフェーズ(phase)・状態の変更履歴", "why": "projects は現在値のみ", "to_add": "案件の変更履歴表"},
     {"what": "監査ログ(audit_logs)・通知(notifications)", "why": "操作の副産物で件数が多く、案件の欄が無い/導出物。時系列の主役でない", "to_add": "案件別に絞れる欄と、載せる level の裁定"},
     {"what": "会議の本文(文字起こし・要点)", "why": "容量が大きく本文は載せぬ(題・日付・状態のみ)", "to_add": "別の読取口(既存 /meetings/{id})で引く"},
@@ -53,6 +57,53 @@ NOT_IN_TIMELINE: List[Dict[str, str]] = [
 
 _CLIP_TITLE, _CLIP_SUMMARY = 120, 240
 MAX_SCAN = 20000   # 源ごとの走査の上限(超えたら truncated_sources に名を出す)
+
+
+STRICT_FB_TITLE = "(題なし・先方FB)"
+
+
+def post_title_mode() -> str:
+    """旗 PROJECT_POST_TITLE_FIELD: 未設定/off=今の挙動(題=本文の先頭)・on=題の欄があれば題・strict=題が無い先方FBは固定語(本文先頭を晒さぬ)。"""
+    import os
+    v = os.getenv("PROJECT_POST_TITLE_FIELD", "").strip().lower()
+    return v if v in ("on", "strict") else "off"
+
+
+def post_item_title(p) -> Optional[str]:
+    mode = post_title_mode()
+    if mode == "off":
+        return p.body
+    if p.title:
+        return p.title
+    if mode == "strict" and (p.source == "client_fb"):
+        return STRICT_FB_TITLE
+    return p.body
+
+
+def task_dm_enabled() -> bool:
+    """旗 TIMELINE_TASK_DM(既定 off)。"""
+    import os
+    return os.getenv("TIMELINE_TASK_DM", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def task_dm_since() -> Optional[datetime]:
+    """切り替え時刻 TIMELINE_TASK_DM_SINCE(ISO8601・空=全期間)。不正値は全期間でなく安全側(何も載せぬ)へ倒すため例外にせず遠い未来を返す。"""
+    import os
+    raw = os.getenv("TIMELINE_TASK_DM_SINCE", "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw).replace(tzinfo=None)
+    except ValueError:
+        return datetime(9999, 12, 31)
+
+
+def task_dm_clause(viewer):
+    """DM の当事者のみ(admin でも当事者でなければ見えぬ)。1:1 は sender/recipient、3人以上は dm_thread_participants。"""
+    from sqlalchemy import select
+    D, P = models.DirectMessage, models.DmThreadParticipant
+    return or_(D.sender_id == viewer.id, D.recipient_id == viewer.id,
+               D.thread_id.in_(select(P.thread_id).where(P.user_id == viewer.id)))
 
 
 def _clip(s: Any, n: int) -> Optional[str]:
@@ -104,10 +155,13 @@ def _rng(col, since, until, include_future, now):
 
 def collect_items(db: Session, project_id: int, types: Optional[Iterable[str]], since: Optional[datetime],
                   until: Optional[datetime], include_future: bool, now: datetime,
-                  consensus_filter=None) -> Tuple[List[Dict[str, Any]], List[str]]:
+                  consensus_filter=None, post_filter=None, dm_filter=None, dm_since: Optional[datetime] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
     """案件の時系列の全行(未整列)と、走査上限に達した源の名を返す。読むだけ。
-    consensus_filter: 合意記録の閲覧の絞り(SQL 条件)があれば渡す(CONSENSUS_VIEW_PARTIES_ONLY 等に追従)。"""
-    want = set(types) if types else set(TIMELINE_TYPES)
+    consensus_filter: 合意記録の閲覧の絞り(SQL 条件)があれば渡す(CONSENSUS_VIEW_PARTIES_ONLY 等に追従)。
+    post_filter: 案件単位の投稿(project_post)の閲覧の絞り(同じ仕組み・SQL 条件)。
+    dm_filter: task の DM(task_dm)の閲覧の絞り(SQL 条件=当事者のみ)。None=載せぬ(旗 off・識別の無い読み手)。dm_since=切り替え時刻(これ以後のみ)。"""
+    # types=None のみ「全種」。空の並び(名指しが全て外された時など)は空の結果(空を全種と取り違えて合意の行を漏らさぬ)
+    want = set(TIMELINE_TYPES) if types is None else set(types)
     out: List[Dict[str, Any]] = []
     trunc: List[str] = []
     M = models
@@ -153,6 +207,14 @@ def collect_items(db: Session, project_id: int, types: Optional[Iterable[str]], 
             return _item(h.changed_at, "task_due_change", h.id, actor=h.changed_by, title=r[1], summary=f"期日 {o}→{n}",
                          task_id=h.task_id, shot_id=task_shot.get(h.task_id), ref={"old": o, "new": n, "change_source": _val(h.change_source)})
         run("task_due_change", q, f)
+    if "task_assignee_change" in want and task_ids:
+        A = M.TaskAssigneeHistory
+        q = db.query(A, M.Task.name).join(M.Task, M.Task.id == A.task_id).filter(
+            M.Task.project_id == project_id, *_rng(A.changed_at, since, until, include_future, now))
+        run("task_assignee_change", q, lambda r: _item(r[0].changed_at, "task_assignee_change", r[0].id, actor=r[0].changed_by, title=r[1],
+                                                        summary=f"担当 {r[0].old_assigned_to}→{r[0].new_assigned_to}", task_id=r[0].task_id,
+                                                        shot_id=task_shot.get(r[0].task_id),
+                                                        ref={"old": r[0].old_assigned_to, "new": r[0].new_assigned_to, "change_source": r[0].change_source, "ref": r[0].ref}))
     if "meeting" in want:
         q = db.query(M.Meeting).filter(M.Meeting.project_id == project_id, *_rng(M.Meeting.date, since, until, include_future, now))
         run("meeting", q, lambda m: _item(m.date, "meeting", m.id, title=m.title, summary=f"議事録 状態={m.status}", ref={"status": m.status, "event_id": m.event_id}))
@@ -164,7 +226,7 @@ def collect_items(db: Session, project_id: int, types: Optional[Iterable[str]], 
                 conds.append(c)
         q = db.query(M.Decision).filter(or_(*conds), *_rng(M.Decision.date, since, until, include_future, now))
         run("decision", q, lambda d: _item(d.date, "decision", d.id, title=d.content, task_id=d.task_id, shot_id=d.shot_id,
-                                            ref={"meeting_id": d.meeting_id, "superseded": bool(d.superseded)}))
+                                            ref={"meeting_id": d.meeting_id, "superseded": bool(d.superseded), "source": d.source, "source_ref": d.source_ref}))
     if shot_ids and want & {"retake_created", "retake_acknowledged", "retake_closed"}:
         sc = in_(M.Retake.shot_id, shot_ids)
         def rk(col, typ, who, extra):
@@ -211,6 +273,23 @@ def collect_items(db: Session, project_id: int, types: Optional[Iterable[str]], 
     if "note" in want:
         q = db.query(M.Note).filter(M.Note.project_id == project_id, *_rng(M.Note.created_at, since, until, include_future, now))
         run("note", q, lambda n: _item(n.created_at, "note", n.id, actor=n.created_by, title=n.title or "(無題のノート)"))
+    if "project_post" in want:
+        P = M.ProjectPost
+        q = db.query(P).filter(P.project_id == project_id, *_rng(P.created_at, since, until, include_future, now))
+        if post_filter is not None:
+            q = q.filter(post_filter)
+        run("project_post", q, lambda p: _item(p.created_at, "project_post", p.id, actor=p.posted_by, title=post_item_title(p), summary=f"種別={p.kind}" + (f" 名義={p.from_label}" if p.from_label else ""),
+                                                task_id=p.task_id, shot_id=p.shot_id,
+                                                ref={"kind": p.kind, "from_label": p.from_label, "parent_id": p.parent_id, "to_user_id": p.to_user_id,
+                                                     "client_fb_ref": p.client_fb_ref, "source": p.source}))
+    if "task_dm" in want and dm_filter is not None and task_ids:
+        D, T = M.DirectMessage, M.TaskDmThread
+        extra = [D.created_at >= dm_since] if dm_since is not None else []
+        q = db.query(D, T.task_id).join(T, T.thread_id == D.thread_id).filter(
+            in_(T.task_id, task_ids), dm_filter, *extra, *_rng(D.created_at, since, until, include_future, now))
+        run("task_dm", q, lambda r: _item(r[0].created_at, "task_dm", r[0].id, actor=r[0].sender_id, title=r[0].body,
+                                           summary=f"task DM thread={r[0].thread_id}", task_id=r[1], shot_id=task_shot.get(r[1]),
+                                           ref={"thread_id": r[0].thread_id, "recipient_id": r[0].recipient_id}))
     if "event" in want:
         q = db.query(M.Event).filter(M.Event.project_id == project_id, *_rng(M.Event.start_time, since, until, include_future, now))
         run("event", q, lambda e: _item(e.start_time, "event", e.id, title=e.title, summary=f"予定 種別={_val(e.type)} 場所={e.location or ''}",
@@ -235,3 +314,94 @@ def build_timeline(items: List[Dict[str, Any]], truncated_sources: List[str], or
     nxt = encode_cursor(key(page[-1])) if len(items) > limit and page else None
     return {"total": total, "counts_by_type": counts, "order": order, "limit": limit, "next_cursor": nxt,
             "truncated_sources": truncated_sources, "items": page}
+
+
+# ---- cmd_820 (e)/§20: fields=extended の時だけ返す新欄(導出のみ・新表なし・既定の応答は不変) ----
+EXTENDED_FIELDS = {
+    "origin": "{kind, place, ref}: kind=行の source(casper/client_fb/manual 等)か calendar(Calendar 自身の表)・place=型ごとの固定語・ref=出典 source_ref(自由記述)",
+    "role": "声の主体: internal(社内)|external(社外=先方の声)。誰が書いたか(機械)は via_machine と別軸",
+    "via_machine": "機械(Casper/MCP/システム)が書いた/動いたか",
+    "has_attachment": "添付の有無(真偽のみ・パス/URL は返さぬ)",
+    "version": "asset=版・meeting=version_group・他は null(投稿・決定の編集版は Calendar に無い=返せぬ)",
+}
+_PLACE = {"task_created": "task", "task_status": "task", "task_due_change": "task", "task_assignee_change": "task", "meeting": "minutes",
+          "decision": "decision", "retake_created": "retake", "retake_acknowledged": "retake", "retake_closed": "retake", "consensus": "consensus",
+          "asset": "asset", "delivery": "delivery", "change_request": "change_request", "trouble": "trouble", "note": "note",
+          "project_post": "project_post", "task_dm": "task_dm", "event": "event"}
+_MACHINE_SOURCES = ("mcp", "system", "casper")
+
+
+def _has_json_list(v) -> bool:
+    if not v:
+        return False
+    try:
+        import json
+        x = json.loads(v) if isinstance(v, str) else v
+        return bool(x)
+    except ValueError:
+        return True
+
+
+def _blank_ext(typ: str) -> Dict[str, Any]:
+    return {"origin": {"kind": "calendar", "place": _PLACE.get(typ, typ), "ref": None}, "role": "internal", "via_machine": False,
+            "has_attachment": False, "version": None}
+
+
+def add_extended_fields(db: Session, items: List[Dict[str, Any]]) -> None:
+    """ページ内の行へ新欄を足す(行の可視性は collect_items で決済み=見えぬ行の欄は出ぬ)。ref の change_source・各表の列から導出する。"""
+    M = models
+    by: Dict[str, List[int]] = {}
+    for it in items:
+        by.setdefault(it["type"], []).append(it["source_id"])
+    rows: Dict[Tuple[str, int], Any] = {}
+
+    def load(typ, model, ids):
+        for r in db.query(model).filter(model.id.in_(ids)).all():
+            rows[(typ, r.id)] = r
+    if by.get("project_post"):
+        load("project_post", M.ProjectPost, by["project_post"])
+    for t in ("retake_created", "retake_acknowledged", "retake_closed"):
+        if by.get(t):
+            load(t, M.Retake, by[t])
+    if by.get("decision"):
+        load("decision", M.Decision, by["decision"])
+    if by.get("asset"):
+        load("asset", M.Asset, by["asset"])
+    if by.get("meeting"):
+        load("meeting", M.Meeting, by["meeting"])
+    if by.get("consensus"):
+        for h, rec in db.query(M.ConsensusRecordHistory, M.ConsensusRecord).join(M.ConsensusRecord, M.ConsensusRecord.id == M.ConsensusRecordHistory.record_id).filter(
+                M.ConsensusRecordHistory.id.in_(by["consensus"])).all():
+            rows[("consensus", h.id)] = rec
+    for it in items:
+        typ, sid = it["type"], it["source_id"]
+        x = _blank_ext(typ)
+        r = rows.get((typ, sid))
+        if typ in ("task_status", "task_due_change", "task_assignee_change"):
+            cs = (it.get("ref") or {}).get("change_source")
+            x["via_machine"] = cs in _MACHINE_SOURCES
+        elif typ == "project_post" and r is not None:
+            src = r.source or "manual"
+            x["origin"] = {"kind": src, "place": "project_post", "ref": r.source_ref}
+            x["role"] = "external" if (src == "client_fb" or r.kind == "fb") else "internal"
+            x["via_machine"] = src == "casper"
+            x["has_attachment"] = bool(_has_json_list(r.attachments) or r.video_url or r.reference_url or r.thumbnail_url)
+        elif typ.startswith("retake") and r is not None:
+            ext = r.source == "client_fb"
+            x["origin"] = {"kind": "client_fb" if ext else "calendar", "place": "retake", "ref": r.client_fb_ref}
+            x["role"] = "external" if ext else "internal"
+            x["has_attachment"] = bool(_has_json_list(r.attachments) or r.video_url or r.paint_image)
+        elif typ == "consensus" and r is not None:
+            src = r.source or "manual"
+            x["origin"] = {"kind": src, "place": "consensus", "ref": r.source_ref}
+            x["via_machine"] = src == "casper"
+        elif typ == "decision" and r is not None:
+            src = getattr(r, "source", None)
+            x["origin"] = {"kind": src or "calendar", "place": "decision", "ref": getattr(r, "source_ref", None)}
+            x["via_machine"] = src == "casper"
+        elif typ == "asset" and r is not None:
+            x["has_attachment"] = True
+            x["version"] = str(r.version) if r.version is not None else None
+        elif typ == "meeting" and r is not None:
+            x["version"] = r.version_group
+        it.update(x)

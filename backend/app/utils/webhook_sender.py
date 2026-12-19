@@ -74,3 +74,19 @@ def send_webhook_in_thread(event_type: str, payload: dict) -> None:
             pass
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+def dm_task_context(db, thread_id) -> dict:
+    """cmd_818 ⑤: DM 新着 webhook に足す案件 id・task id(task 専用スレッドの時のみ値が入り、無ければ None)。
+    解決の失敗で DM の送信を止めぬ(例外は握って None)。"""
+    out = {"project_id": None, "task_id": None}
+    try:
+        from .. import models
+        row = (db.query(models.Task.id, models.Task.project_id)
+               .join(models.TaskDmThread, models.TaskDmThread.task_id == models.Task.id)
+               .filter(models.TaskDmThread.thread_id == thread_id).first())
+        if row:
+            out["task_id"], out["project_id"] = row[0], row[1]
+    except Exception:
+        pass
+    return out

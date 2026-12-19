@@ -97,7 +97,9 @@ def create_decision(db: Session, decision: schemas.DecisionCreate) -> models.Dec
         content=decision.content,
         date=decision.date or now_jst_naive(),
         superseded=decision.superseded,
-        project_id=decision.project_id
+        project_id=decision.project_id,
+        shot_id=decision.shot_id,   # cmd_820 (e): 従来は捨てていた(既存の呼び手は None を渡しており不変)
+        task_id=decision.task_id,
     )
     db.add(db_decision)
     db.commit()

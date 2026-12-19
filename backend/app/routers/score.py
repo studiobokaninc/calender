@@ -268,7 +268,7 @@ def create_retake(
         if _t is None:
             raise _unprocessable("task_id に該当するタスクが存在しません")
         if _t.shot_id is None:
-            raise _unprocessable("この task には shot が無く、shot_id を補えません。shot の無い task への発令は受け付けておりません")
+            raise _unprocessable("この task には shot が無く、shot_id を補えません。shot の無い task への発令は受け付けておりません(shot に紐付かぬ FB は POST /api/project-posts に kind=fb で記録できます)")
         retake_in.shot_id = _t.shot_id
 
     # R04: shot の実在・task/asset の所属検査
@@ -379,7 +379,8 @@ def create_retake(
         thread_id=retake_in.thread_id,
         message_id=retake_in.message_id,
         introduced_by=retake_in.introduced_by,
-        qc_url=retake_in.qc_url, video_url=retake_in.video_url, thumbnail_url=retake_in.thumbnail_url,  # cmd_817 ⑦
+        video_url=retake_in.video_url, thumbnail_url=retake_in.thumbnail_url,  # cmd_817 ⑦
+        from_label=(retake_in.from_label or "").strip() or None,  # cmd_818 ③: 名義のみ(記録者 created_by は人のまま)
     )
     db.add(db_retake)
     db.flush()
@@ -440,9 +441,12 @@ def update_retake_refs(
     if not (current_user.role == "admin" or db_retake.created_by in (actor_id, current_user.id)):
         raise HTTPException(status_code=403, detail="このリテイクの参照を更新する権限がありません")
     data = refs_in.model_dump(exclude_unset=True)
-    for k in ("thread_id", "message_id", "qc_url", "video_url", "thumbnail_url"):
+    for k in ("thread_id", "message_id", "video_url", "thumbnail_url", "from_label"):
         if k in data:
-            setattr(db_retake, k, data[k])
+            v = data[k]
+            if k == "from_label" and isinstance(v, str):
+                v = v.strip() or None  # cmd_818 ③
+            setattr(db_retake, k, v)
     db_retake.updated_at = now_jst_naive()
     db.commit()
     db.refresh(db_retake)
@@ -1138,7 +1142,9 @@ def send_direct_message(
     db.refresh(db_dm)
 
     from app.utils.webhook_sender import send_webhook_in_thread
+    from app.utils.webhook_sender import dm_task_context
     send_webhook_in_thread("dm_thread.new_message", {
+        **dm_task_context(db, db_dm.thread_id),   # cmd_818 ⑤: project_id・task_id(task 専用スレッドのみ・追加の欄)
         "thread_id": db_dm.thread_id,
         "message_id": db_dm.id,
         "sender_id": db_dm.sender_id,

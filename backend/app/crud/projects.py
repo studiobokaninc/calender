@@ -28,9 +28,13 @@ def get_projects(db: Session, skip: int = 0, limit: int = 100, display_status_in
         query = query.filter(models.Project.display_status.in_(display_status_in))
     return query.offset(skip).limit(limit).all()
 
-def create_project(db: Session, project: schemas.ProjectCreate) -> models.Project:
-    """新規プロジェクトを作成"""
+def create_project(db: Session, project: schemas.ProjectCreate, source: str = "api") -> models.Project:
+    """新規プロジェクトを作成。cmd_820 (d): created_at/updated_at を新設時に入れる(以前は NULL=readonly の updated_since から漏れた・既存行は書き換えぬ)。
+    commit 後に旗 PROJECT_CREATED_WEBHOOK(既定 off)で新設を知らせる(source=api|mcp)。"""
+    _now = now_jst_naive()
     db_project = models.Project(
+        created_at=_now,
+        updated_at=_now,
         name=project.name,
         description=project.description,
         status=project.status or models.ProjectStatus.PLANNING,
@@ -44,6 +48,8 @@ def create_project(db: Session, project: schemas.ProjectCreate) -> models.Projec
     db.add(db_project)
     db.commit()
     db.refresh(db_project)
+    from ..utils.project_events import notify_project_created
+    notify_project_created(db_project, source)
     return db_project
 
 def update_project(db: Session, db_project: models.Project, project_in: schemas.ProjectUpdate) -> models.Project:

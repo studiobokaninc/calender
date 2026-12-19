@@ -6,16 +6,32 @@
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from .. import models, morning_digest
+from .. import models, morning_digest, casper_read
 from ..database import get_db
-from ..security import get_current_user
+from ..security import verify_token
 from ..timezone import now_jst_naive
 from .score import _member_project_ids, _view_membership_enforced
 
 router = APIRouter(prefix="/api/morning-digest", tags=["morning-digest"])
+
+
+async def _digest_viewer(
+    authorization: Optional[str] = Header(None),
+    x_casper_read_token: Optional[str] = Header(None),
+    x_actor_user_id: Optional[int] = Header(None),
+    db: Session = Depends(get_db),
+) -> Optional[models.User]:
+    """見る人。通常は従前どおり JWT(get_current_user と同じ解決・同じ 401)。cmd_817 ⑧: CASPER_READ_ENABLED=1 かつ
+    CASPER_READ_TOKEN と一致する時だけ機械の読取の道(絞りが on なら X-Actor-User-Id 必須)。既定 off は今の挙動のまま。"""
+    if casper_read.is_casper_read_request(authorization, x_casper_read_token):
+        return casper_read.resolve_machine_viewer(db, x_actor_user_id, casper_read.membership_enforced())
+    bearer = casper_read.bearer_of(authorization)
+    if not bearer:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"})
+    return await verify_token(bearer, db, x_actor_user_id)
 
 
 @router.get("")
@@ -29,10 +45,10 @@ def get_morning_digest(
     item_limit: int = Query(500, ge=1, le=5000, description="各一覧の最大件数(count は常に全数)"),
     as_of: Optional[date] = Query(None, description="基準日(既定は今日・JST)。試験・再現用"),
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: Optional[models.User] = Depends(_digest_viewer),
 ):
     visible = None
-    if _view_membership_enforced():
+    if _view_membership_enforced() and current_user is not None:
         visible = _member_project_ids(db, current_user)  # admin は None=全件
         if visible is not None and project_id is not None and project_id not in visible:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="この案件の閲覧権がありません(案件に所属していません)")

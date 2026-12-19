@@ -1073,9 +1073,9 @@ class RetakeCreate(RetakeBase):
     asset_missing_reason: Optional[str] = Field(None, max_length=255)
     reference_url: Optional[str] = None
     attachments: Optional[List[str]] = Field(None, max_length=50)  # NAS パス等の参照のみ。本体は持たぬ
-    qc_url: Optional[str] = None          # cmd_817 ⑦: Score QC の直リンク
-    video_url: Optional[str] = None       # cmd_817 ⑦: MP4 の直リンク
+    video_url: Optional[str] = None       # cmd_817 ⑦: MP4 の直リンク(QC ページの直リンクは reference_url)
     thumbnail_url: Optional[str] = None   # cmd_817 ⑦: この FB の個別サムネ
+    from_label: Optional[str] = Field(None, max_length=100)  # cmd_818 ③: 名義(例 Casper)。記録者は人のまま・利用者行は作らぬ
     received_at: Optional[datetime] = None
     thread_id: Optional[str] = Field(None, max_length=64)
     message_id: Optional[str] = Field(None, max_length=64)
@@ -1083,7 +1083,7 @@ class RetakeCreate(RetakeBase):
     # 別名で受けた名の控え(値は入れぬ)。送り手からは受け付けぬ(validator が先に捨てる)。
     alias_used: List[str] = Field(default_factory=list, exclude=True)
 
-    @field_validator("qc_url", "video_url", "thumbnail_url")
+    @field_validator("video_url", "thumbnail_url")
     @classmethod
     def _card_urls(cls, v):
         return _check_card_url(v)
@@ -1185,9 +1185,9 @@ class Retake(RetakeBase):
     introduced_by: Optional[int] = None
     acknowledged_at: Optional[datetime] = None  # cmd_815 R07
     acknowledged_by: Optional[int] = None
-    qc_url: Optional[str] = None  # cmd_817 ⑦
     video_url: Optional[str] = None
     thumbnail_url: Optional[str] = None
+    from_label: Optional[str] = None  # cmd_818 ③
     timecodes: List[RetakeTimecode] = []
     stage: Optional[str] = None  # cmd_809 R11: 読む時に導出(列に持たぬ)
     unacknowledged_days: Optional[int] = None  # cmd_815 R07: 未受領の経過日数(導出。受領済み・closed は None)
@@ -1207,11 +1207,12 @@ class RetakeTimecodeResolutionUpdate(BaseModel):
 class RetakeRefsUpdate(BaseModel):
     thread_id: Optional[str] = Field(None, max_length=64)
     message_id: Optional[str] = Field(None, max_length=64)
-    qc_url: Optional[str] = None          # cmd_817 ⑦(送った物だけ直す・null で消す)
+    # cmd_817 ⑦(送った物だけ直す・null で消す)
     video_url: Optional[str] = None
     thumbnail_url: Optional[str] = None
+    from_label: Optional[str] = Field(None, max_length=100)  # cmd_818 ③
 
-    @field_validator("qc_url", "video_url", "thumbnail_url")
+    @field_validator("video_url", "thumbnail_url")
     @classmethod
     def _card_urls(cls, v):
         return _check_card_url(v)
@@ -1578,6 +1579,8 @@ class ReadonlyProject(BaseModel):
     priority: Optional[str] = None
     color: Optional[str] = None
     display_status: Optional[str] = None
+    client_ref: Optional[str] = None   # cmd_820 (d): 追加のみ(webhook の欄と揃える・差分で拾った案件を突合できるように)
+    phase: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -1765,6 +1768,10 @@ class ReadonlyDecision(BaseModel):
     content: str
     date: Optional[datetime] = None
     superseded: bool
+    source: Optional[str] = None            # cmd_820 (e): 追加のみ(外から受けた決定の出典。既存行は null)
+    source_ref: Optional[str] = None
+    recorded_by: Optional[int] = None
+    created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -1815,9 +1822,10 @@ class ReadonlyRetake(BaseModel):
     introduced_by: Optional[int] = None
     acknowledged_at: Optional[datetime] = None  # cmd_815 R07
     acknowledged_by: Optional[int] = None
-    qc_url: Optional[str] = None  # cmd_817 ⑦
     video_url: Optional[str] = None
     thumbnail_url: Optional[str] = None
+    from_label: Optional[str] = None  # cmd_818 ③
+    shot_code: Optional[str] = None   # cmd_818 ⑦: カット名(読取時に shot_id から導出・列は増やさぬ)
     timecodes: List[ReadonlyRetakeTimecode] = []
     stage: Optional[str] = None
     unacknowledged_days: Optional[int] = None  # cmd_815 R07

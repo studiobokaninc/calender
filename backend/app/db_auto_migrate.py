@@ -3,6 +3,130 @@ import sqlite3
 import os
 import sys
 
+# --- cmd_820: 新しい表・列の DDL(定数化=試験が import して create_all の形と一致を確かめる・check_and_migrate_db は import で走らぬ) ---
+PROJECT_ROOMS_DDL = [
+    """CREATE TABLE IF NOT EXISTS project_rooms (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL,
+        room_kind VARCHAR(20) NOT NULL,
+        room_id VARCHAR(128) NOT NULL,
+        display_name VARCHAR(100),
+        created_by INTEGER NOT NULL,
+        created_at DATETIME NOT NULL,
+        updated_at DATETIME
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_project_rooms_project_kind_room ON project_rooms(project_id, room_kind, room_id)",
+    "CREATE INDEX IF NOT EXISTS ix_project_rooms_project_id ON project_rooms(project_id)",
+    "CREATE INDEX IF NOT EXISTS ix_project_rooms_created_by ON project_rooms(created_by)",
+    "CREATE INDEX IF NOT EXISTS ix_project_rooms_kind_room ON project_rooms(room_kind, room_id)",
+]
+PROJECT_POST_READS_DDL = [
+    """CREATE TABLE IF NOT EXISTS project_post_reads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        project_id INTEGER NOT NULL,
+        last_read_post_id INTEGER NOT NULL,
+        last_read_at DATETIME NOT NULL,
+        updated_at DATETIME
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_project_post_reads_user_project ON project_post_reads(user_id, project_id)",
+    "CREATE INDEX IF NOT EXISTS ix_project_post_reads_user_id ON project_post_reads(user_id)",
+]
+PROJECT_POST_FILES_DDL = [
+    """CREATE TABLE IF NOT EXISTS project_post_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        post_id INTEGER NOT NULL,
+        project_id INTEGER NOT NULL,
+        stored_name VARCHAR(64) NOT NULL,
+        original_name VARCHAR(255),
+        content_type VARCHAR(100),
+        size_bytes INTEGER NOT NULL,
+        sha256 VARCHAR(64),
+        created_by INTEGER NOT NULL,
+        created_at DATETIME NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_project_post_files_post_id ON project_post_files(post_id)",
+    "CREATE INDEX IF NOT EXISTS ix_project_post_files_project_id ON project_post_files(project_id)",
+]
+TASK_ASSIGNEE_HISTORY_DDL = [
+    """CREATE TABLE IF NOT EXISTS task_assignee_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        old_assigned_to INTEGER,
+        new_assigned_to INTEGER,
+        changed_at DATETIME NOT NULL,
+        changed_by INTEGER,
+        change_source VARCHAR(50) NOT NULL,
+        ref VARCHAR(255)
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_task_assignee_history_task_id ON task_assignee_history(task_id)",
+    "CREATE INDEX IF NOT EXISTS ix_task_assignee_history_changed_at ON task_assignee_history(changed_at)",
+]
+# project_posts の双子 CREATE(818 の表は create_all のみだった。新規 DB/別経路でも欠けぬよう揃える。title 列は 820 で追加)
+PROJECT_POSTS_DDL = [
+    """CREATE TABLE IF NOT EXISTS project_posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL,
+        task_id INTEGER,
+        shot_id INTEGER,
+        parent_id INTEGER,
+        kind VARCHAR(50) NOT NULL,
+        body TEXT NOT NULL,
+        title VARCHAR(120),
+        from_label VARCHAR(100),
+        posted_by INTEGER NOT NULL,
+        to_user_id INTEGER,
+        source VARCHAR(50),
+        client_request_id VARCHAR(255),
+        source_ref VARCHAR(255),
+        client_fb_ref VARCHAR(255),
+        reference_url TEXT,
+        video_url TEXT,
+        thumbnail_url TEXT,
+        attachments TEXT,
+        received_at DATETIME,
+        created_at DATETIME NOT NULL,
+        updated_at DATETIME,
+        CONSTRAINT uq_project_post_source_client_request UNIQUE (source, client_request_id)
+    )""",
+] + [f"CREATE INDEX IF NOT EXISTS ix_project_posts_{c} ON project_posts({c})"
+     for c in ("project_id", "task_id", "shot_id", "parent_id", "kind", "posted_by", "to_user_id", "client_fb_ref", "created_at", "id")]
+# 既存表への列追加(NULL 可・FK なし・既存行は NULL のまま): (表, 列, DDL)
+CMD820_ADD_COLUMNS = [
+    ("project_posts", "title", "VARCHAR(120)"),
+    ("decisions", "source", "VARCHAR(50)"),
+    ("decisions", "source_ref", "VARCHAR(255)"),
+    ("decisions", "client_request_id", "VARCHAR(255)"),
+    ("decisions", "recorded_by", "INTEGER"),
+    ("decisions", "created_at", "DATETIME"),
+]
+
+
+def _migrate_cmd820(cursor):
+    """cmd_820 の表・列(追加のみ・FK なし・既存行不変・冪等)。順序: ①表(IF NOT EXISTS) ②既存表への欠け列の ALTER ③索引。
+    索引は列が揃ってから張る(古い形の表に無い列への索引で全体が落ちぬよう、1 本ずつ失敗を飛ばす)。"""
+    index_stmts = []
+    for ddl_list in (PROJECT_ROOMS_DDL, PROJECT_POST_READS_DDL, PROJECT_POST_FILES_DDL, TASK_ASSIGNEE_HISTORY_DDL, PROJECT_POSTS_DDL):
+        for stmt in ddl_list:
+            if "INDEX" in stmt.split("(")[0].upper():
+                index_stmts.append(stmt)
+            else:
+                cursor.execute(stmt)
+    for table, col, ddl in CMD820_ADD_COLUMNS:
+        cursor.execute(f"PRAGMA table_info({table})")
+        cols = {row[1] for row in cursor.fetchall()}
+        if cols and col not in cols:          # cols が空=表が無い(create_all が後で作る)ゆえ ALTER せぬ
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    cursor.execute("PRAGMA table_info(decisions)")
+    if cursor.fetchall():
+        index_stmts.append("CREATE UNIQUE INDEX IF NOT EXISTS uq_decisions_source_client_request ON decisions(source, client_request_id)")
+    for stmt in index_stmts:
+        try:
+            cursor.execute(stmt)
+        except sqlite3.OperationalError as e:
+            print(f"cmd_820: 索引の作成を飛ばしました({e}): {stmt[:80]}")
+
+
 def check_and_migrate_db():
     # データベースファイルのパス
     db_path = os.path.join(os.path.dirname(__file__), 'project_management.db')
@@ -420,9 +544,9 @@ def check_and_migrate_db():
                 ("introduced_by", "INTEGER"),
                 ("acknowledged_at", "DATETIME"),  # cmd_815 R07
                 ("acknowledged_by", "INTEGER"),   # cmd_815 R07
-                ("qc_url", "TEXT"),               # cmd_817 ⑦ 1FB=1カード
                 ("video_url", "TEXT"),            # cmd_817 ⑦
                 ("thumbnail_url", "TEXT"),        # cmd_817 ⑦
+                ("from_label", "VARCHAR(100)"),   # cmd_818 ③: 名義(NULL=名義なし・既存行不変・FKなし)
             ]
             cursor.execute("PRAGMA table_info(retakes)")
             existing_retake_cols = {row[1] for row in cursor.fetchall()}
@@ -918,6 +1042,7 @@ def check_and_migrate_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_record_history_record_id ON consensus_record_history(record_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_record_history_changed_at ON consensus_record_history(changed_at)")
 
+        _migrate_cmd820(cursor)   # cmd_820: 案件の部屋・既読・添付・担当履歴・project_posts.title・decisions の出典列
         conn.commit()
         print("Score 関連テーブルの確認・作成を完了しました。")
 

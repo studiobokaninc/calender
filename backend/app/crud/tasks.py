@@ -831,7 +831,8 @@ def update_task(
     db_task: models.Task, 
     task_in: schemas.TaskUpdate, 
     actor_id: Optional[int] = None,
-    change_source: models.TaskChangeSource = models.TaskChangeSource.MANUAL
+    change_source: models.TaskChangeSource = models.TaskChangeSource.MANUAL,
+    history_ref: Optional[str] = None,
 ) -> models.Task:
     """タスク情報を更新。
     task_status_redesign_plan.md §3.1 に従い、auto_started/auto_delayed の書き換えと
@@ -1048,6 +1049,11 @@ def update_task(
 
     # cmd_774: 担当者が変わったら専用スレッドへ新担当者を参加させる(旧担当者は外さぬ)。同一commitで確定。
     if db_task.assigned_to != original_assignee:
+        # cmd_820 (e)/§21: 担当変更の履歴(以後のみ・既存行は作らぬ・同一 commit)。changed_by は actor のまま(None なら None)。
+        db.add(models.TaskAssigneeHistory(
+            task_id=db_task.id, old_assigned_to=original_assignee, new_assigned_to=db_task.assigned_to,
+            changed_at=change_time, changed_by=actor_id,
+            change_source=str(getattr(change_source, "value", change_source)), ref=history_ref))
         ensure_users_in_task_dm_thread(db, db_task.id, [db_task.assigned_to], commit=False)
         # cmd_815 R12: 既存リテイクの assigned_to を追随(環境変数フラグ・既定 off。同一 commit)
         retake_lifecycle.follow_task_assignee(db, db_task.id, original_assignee, db_task.assigned_to)
@@ -1107,6 +1113,7 @@ def delete_task(db: Session, db_task: models.Task) -> None:
     shot_id = db_task.shot_id  # 削除前に退避
     # 履歴も削除
     db.execute(text("DELETE FROM task_status_history WHERE task_id = :tid"), {"tid": db_task.id})
+    db.execute(text("DELETE FROM task_assignee_history WHERE task_id = :tid"), {"tid": db_task.id})   # cmd_820 (e): FK なしの新表ゆえ自分で消す
     db.delete(db_task)
     db.commit()
     if shot_id is not None:

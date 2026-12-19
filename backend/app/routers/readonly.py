@@ -1,5 +1,6 @@
 import logging
 import os
+from sqlalchemy import func, or_
 from datetime import datetime
 from typing import Optional
 
@@ -14,7 +15,7 @@ from ..recurrence import RecurrenceError, sort_key_desc
 from ..database import get_db
 from ..readonly_paging import page_rows
 from ..security import verify_readonly_token, verify_token
-from .. import project_timeline
+from .. import project_timeline, casper_read
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,11 @@ def list_projects(
     q = db.query(models.Project)
     dt = _parse_updated_since(updated_since)
     if dt:
-        q = q.filter(models.Project.updated_at >= dt)
+        if (os.getenv("READONLY_PROJECTS_INCLUDE_UNDATED") or "").strip().lower() in ("1", "true", "on", "yes"):
+            # cmd_820 (d) 旗(既定 off=今と同じ): 更新時刻が NULL の旧案件(新設時に時刻が入らなかった行)も差分に常に含める
+            q = q.filter(or_(models.Project.updated_at >= dt, models.Project.updated_at.is_(None)))
+        else:
+            q = q.filter(models.Project.updated_at >= dt)
     total, rows, next_cursor = page_rows(q, models.Project.id, [models.Project.created_at.desc(), models.Project.id.desc()], limit, offset, cursor)
     items = [schemas.ReadonlyProject.from_orm(r) for r in rows]
     return schemas.ReadonlyListResponse(total=total, limit=limit, offset=offset, items=items, next_cursor=next_cursor)
@@ -588,6 +593,7 @@ def get_onschedule_stats(
 # ---- cmd_817 ⑥: 案件ごとの時系列(読取専用・新表なし・既存の口は不変) ----
 
 async def _timeline_viewer(
+    x_casper_read_token: Optional[str] = Header(None),
     x_readonly_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
     x_actor_user_id: Optional[int] = Header(None),
@@ -596,6 +602,9 @@ async def _timeline_viewer(
     """認可は他の readonly 口と同じ(専用トークンか通常の認証)。閲覧の絞り(VIEW_MEMBERSHIP_ENFORCE)に使う『見る人』を返す:
     ・JWT/CLI の通常認証 → その利用者(X-Actor-User-Id の扱いは verify_token に従う)。
     ・専用 readonly トークン → 本人の識別が無いゆえ None=絞らぬ(他の readonly 口と同じ)。ただし X-Actor-User-Id を添えれば、その利用者として絞る。"""
+    # cmd_817 ⑧: Casper の機械の読取の道(既定 off・CASPER_READ_ENABLED=1 かつ CASPER_READ_TOKEN 一致の時のみ)。絞りが on なら X-Actor-User-Id 必須。
+    if casper_read.is_casper_read_request(authorization, x_casper_read_token):
+        return casper_read.resolve_machine_viewer(db, x_actor_user_id, casper_read.membership_enforced())
     await verify_readonly_token(x_readonly_token=x_readonly_token, authorization=authorization, x_actor_user_id=x_actor_user_id, db=db)
     bearer = authorization.split("Bearer ", 1)[1].strip() if authorization and authorization.startswith("Bearer ") else None
     svc = os.getenv("SCORE_READONLY_TOKEN")
@@ -621,31 +630,48 @@ def get_project_timeline(
     cursor: Optional[str] = Query(default=None, description="続きから。直前の応答の next_cursor をそのまま指定"),
     include_future: bool = Query(default=False, description="未来の予定(events)も含める。既定は今まで"),
     legend: bool = Query(default=False, description="種類の説明と『載らぬ物』の一覧を応答に付ける"),
+    fields: str = Query(default="basic", description="basic(既定・従来の欄のみ)|extended(origin/role/via_machine/has_attachment/version を各行へ足す)"),
     viewer: Optional[models.User] = Depends(_timeline_viewer),
     db: Session = Depends(get_db),
 ):
     """案件の時系列を一本で返す(読むだけ)。閲覧の絞りは VIEW_MEMBERSHIP_ENFORCE=1 の時、通常認証の利用者(admin 以外)が
     所属外の案件を名指せば 403。合意記録の行は CONSENSUS_VIEW_PARTIES_ONLY=1 でも絞る(見る人が分かる時)。"""
+    if fields not in ("basic", "extended"):
+        raise HTTPException(status_code=400, detail="fields は basic|extended のいずれか")
     if db.query(models.Project.id).filter(models.Project.id == project_id).first() is None:
         raise HTTPException(status_code=404, detail="Project not found")
     from .score import _require_project_member
     from . import consensus as _consensus
+    from . import project_posts as _project_posts
     consensus_filter = None
+    post_filter = None
     if viewer is not None:
         _require_project_member(db, viewer, project_id)  # フラグ on の時のみ効く(既定 off=今の挙動)
         consensus_filter = _consensus._visible_clause(db, viewer)
+        post_filter = _project_posts._visible_clause(db, viewer)  # cmd_818 ①: 案件の投稿も同じ絞り
+    dm_filter = project_timeline.task_dm_clause(viewer) if (viewer is not None and project_timeline.task_dm_enabled()) else None  # cmd_818 ④: 旗 off/識別なしは載せぬ
+    consensus_hidden = viewer is None and _consensus.parties_only_enabled()  # 識別の無い読み手には合意の行を出さぬ(裁定: 閲覧は当事者・記録者・PM以上)
     wanted = None
     if types:
-        wanted = [t.strip() for t in types.split(",") if t.strip()]
-        bad = [t for t in wanted if t not in project_timeline.TIMELINE_TYPES]
+        wanted = [t.strip() for t in types.split(",") if t.strip()] or None   # 「,」だけ等は絞り無し
+        bad = [t for t in (wanted or []) if t not in project_timeline.TIMELINE_TYPES]
         if bad:
             raise HTTPException(status_code=400, detail=f"未知の種類: {bad}。有効: {sorted(project_timeline.TIMELINE_TYPES)}")
+    if consensus_hidden:
+        # 識別の無い読み手には、閲覧が当事者・記録者・PM 以上に限られる種(合意・案件の投稿)の行を出さぬ
+        wanted = [t for t in (wanted if wanted is not None else project_timeline.TIMELINE_TYPES) if t not in ("consensus", "project_post")]
     from ..timezone import now_jst_naive
     items, trunc = project_timeline.collect_items(
-        db, project_id, wanted, _parse_updated_since(since), _parse_updated_since(until), include_future, now_jst_naive(), consensus_filter)
+        db, project_id, wanted, _parse_updated_since(since), _parse_updated_since(until), include_future, now_jst_naive(), consensus_filter, post_filter,
+        dm_filter, project_timeline.task_dm_since())
     out = project_timeline.build_timeline(items, trunc, order, limit, cursor)
     out["project_id"] = project_id
+    if fields == "extended":
+        project_timeline.add_extended_fields(db, out["items"])
     if legend:
         out["types"] = project_timeline.TIMELINE_TYPES
         out["not_in_timeline"] = project_timeline.NOT_IN_TIMELINE
+        out["extended_fields"] = project_timeline.EXTENDED_FIELDS
+        first = db.query(func.min(models.TaskAssigneeHistory.changed_at)).scalar()
+        out["assignee_history_since"] = first.isoformat(timespec="microseconds") if first else None
     return out

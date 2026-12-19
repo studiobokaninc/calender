@@ -10,12 +10,12 @@ from datetime import datetime, timedelta
 from typing import Optional, List
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 from sqlalchemy import or_, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .. import models, security, schemas, status_transitions
+from .. import models, security, schemas, status_transitions, casper_read
 from ..database import get_db
 from ..security import get_current_user
 from ..timezone import now_jst_naive
@@ -122,6 +122,21 @@ class ConsensusOut(BaseModel):
     approved_at: Optional[datetime] = None
     confirmed_by: Optional[int] = None
     confirmed_at: Optional[datetime] = None
+
+    @computed_field
+    @property
+    def pm_approved(self) -> bool:
+        """PM の承認の印が在るか(裁定2: 名義は PM 承認済みと明記)。"""
+        return self.approved_at is not None
+
+    @computed_field
+    @property
+    def notice(self) -> Optional[str]:
+        """名義(from_label)が在り、かつ PM が承認した時だけ出す明記の文言(裁定2: Casper 名・PM 承認済みと明記・断る自由を明示)。
+        未承認の間は None(偽の『承認済み』を出さず、pm_approved=false で Casper が送らぬ判断をする)。"""
+        if not self.from_label or self.approved_at is None:
+            return None
+        return f"{self.from_label} 名義の打診です(PM承認済み)。お断りいただけます。"
 
     class Config:
         from_attributes = True
@@ -352,14 +367,22 @@ async def transition_record(
     return rec
 
 
-# ---- 閲覧の絞り(cmd_817 ③) ------------------------------------------------------------
-# 既定=今の挙動(認証済みなら全件)。段は二つ:
-#   VIEW_MEMBERSHIP_ENFORCE=1(既存・R21): admin 以外は「所属案件の記録」+「自分が当事者/記録者の記録」のみ。
+# ---- 閲覧の絞り(cmd_817 ③・殿の裁定 21:02 の2: 閲覧は当事者・記録者・案件 PM 以上に限定) ------------------
+# ★既定は「当事者・記録者・案件 PM 以上のみ」(admin は全件)。環境変数 CONSENSUS_VIEW_PARTIES_ONLY を 0/false/off/no に
+#   した時だけこの絞りを外す(外した後は VIEW_MEMBERSHIP_ENFORCE の段か、無ければ認証済みなら全件=816 当初の挙動)。
+#   段は二つ:
+#   parties(既定): admin 以外は「自分が当事者(from/to)・記録者の記録」+「自分が PM・Lead 以上の案件の記録」のみ。断る自由のための絞り。
+#   membership(parties を外し VIEW_MEMBERSHIP_ENFORCE=1 の時): 「所属案件の記録」+「自分が当事者/記録者の記録」。
 #       名指しした案件が所属外なら 403。案件なしの記録は当事者・記録者・admin のみ。
-#   CONSENSUS_VIEW_PARTIES_ONLY=1(新・より厳しい。立てればこちらが優先): admin 以外は
-#       「自分が当事者(from/to)・記録者の記録」+「自分が PM・Lead 以上の案件の記録」のみ。断る自由のための絞り。
+def parties_only_enabled() -> bool:
+    v = os.getenv("CONSENSUS_VIEW_PARTIES_ONLY")
+    if v is None or not v.strip():
+        return True
+    return v.strip().lower() not in ("0", "false", "off", "no")
+
+
 def _visibility_mode() -> Optional[str]:
-    if _env_on("CONSENSUS_VIEW_PARTIES_ONLY"):
+    if parties_only_enabled():
         return "parties"
     if _view_membership_enforced():
         return "membership"
@@ -374,7 +397,7 @@ def _pm_project_ids(db: Session, user_id: int) -> List[int]:
 def _visible_clause(db: Session, user: models.User):
     """閲覧の絞りの SQL 条件。絞らぬ時(既定・admin)は None。"""
     mode = _visibility_mode()
-    if mode is None or user.role == "admin":
+    if mode is None or user is None or user.role == "admin":   # user None=機械の道で識別不要の口(絞りが効かぬ時のみ到達)
         return None
     M = models.ConsensusRecord
     own = or_(M.from_user_id == user.id, M.to_user_id == user.id, M.recorded_by == user.id)
@@ -391,10 +414,26 @@ def _can_view(db: Session, user: models.User, rec) -> bool:
 
 def _check_named_project(db: Session, user: models.User, project_id: Optional[int]):
     """membership 段で、所属外の案件を名指しした閲覧は 403(R21 と同じ)。parties 段は clause で絞るのみ。"""
-    if project_id is not None and _visibility_mode() == "membership":
+    if user is not None and project_id is not None and _visibility_mode() == "membership":
         ids = _member_project_ids(db, user)
         if ids is not None and project_id not in ids:
             raise HTTPException(status_code=403, detail="この案件の閲覧権がありません(案件に所属していません)")
+
+
+async def _consensus_reader(
+    authorization: Optional[str] = Header(None),
+    x_casper_read_token: Optional[str] = Header(None),
+    x_actor_user_id: Optional[int] = Header(None),
+    db: Session = Depends(get_db),
+) -> Optional[models.User]:
+    """読む人。通常は従前どおり JWT(同じ 401)。cmd_817 ⑧: CASPER_READ_ENABLED=1 かつ CASPER_READ_TOKEN 一致の時だけ機械の読取の道。
+    合意の閲覧の絞りが効いている間(既定)は X-Actor-User-Id 必須で、その利用者として絞る(Casper は読み書き口・裁定1)。"""
+    if casper_read.is_casper_read_request(authorization, x_casper_read_token):
+        return casper_read.resolve_machine_viewer(db, x_actor_user_id, _visibility_mode() is not None)
+    bearer = casper_read.bearer_of(authorization)
+    if not bearer:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"})
+    return await security.verify_token(bearer, db, x_actor_user_id)
 
 
 def _visible_query(db: Session, user: models.User):
@@ -415,7 +454,7 @@ async def list_records(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: Optional[models.User] = Depends(_consensus_reader),
 ):
     _check_named_project(db, current_user, project_id)
     q = _visible_query(db, current_user)
@@ -558,7 +597,7 @@ async def summary(
     until: Optional[datetime] = Query(None, description="打診日時がこれ未満"),
     as_of: Optional[datetime] = Query(None, description="満期の判定の基準日時(既定=今)・再現用"),
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: Optional[models.User] = Depends(_consensus_reader),
 ):
     """読取専用・DB に書かぬ。閲覧の絞りに従い、見える記録だけを数える。定義は §6.6(K5)・K1。"""
     _check_named_project(db, current_user, project_id)
@@ -593,7 +632,7 @@ async def summary(
 async def get_record(
     record_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: Optional[models.User] = Depends(_consensus_reader),
 ):
     rec = db.query(models.ConsensusRecord).filter(models.ConsensusRecord.id == record_id).first()
     if rec is None:
@@ -697,7 +736,7 @@ async def confirm_record(
         _require_active_user(db, rec.to_user_id, "to_user_id")
         if task.assigned_to != rec.to_user_id:
             try:
-                crud.update_task(db=db, db_task=task, task_in=schemas.TaskUpdate(assigned_to=rec.to_user_id), actor_id=actor.user_id)
+                crud.update_task(db=db, db_task=task, task_in=schemas.TaskUpdate(assigned_to=rec.to_user_id), actor_id=actor.user_id, history_ref=f"consensus:{rec.id}")
             except status_transitions.TransitionError as exc:
                 db.rollback()
                 raise HTTPException(status_code=403, detail=getattr(exc, "body", {}).get("detail", "担当の変更が許されていません"))

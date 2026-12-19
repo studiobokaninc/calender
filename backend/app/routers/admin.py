@@ -141,6 +141,7 @@ async def import_csv_data(
     section = None
     project = None
     imported_projects = 0
+    new_projects = []           # cmd_820 (d): 新設した案件(commit 成功後にまとめて webhook・rollback された物は飛ばさぬ)
     imported_tasks = 0          # 新規追加したタスク数
     updated_task_ids = set()    # 変更が発生した既存タスクの id (二重カウント防止)
     warnings = []
@@ -194,6 +195,7 @@ async def import_csv_data(
                     from ..services.meeting_scanner import create_project_folder
                     create_project_folder(project.name)
                 imported_projects += 1
+                new_projects.append(project)
             else:
                 project.start_date = start_date or project.start_date
                 project.end_date = end_date or project.end_date
@@ -299,6 +301,10 @@ async def import_csv_data(
                 changed = False
                 for attr, new_val in candidates.items():
                     if getattr(task_obj, attr) != new_val:
+                        if attr == "assigned_to":
+                            # cmd_820 (e)/§21: CSV 取込は crud.update_task を通らぬので履歴を直に刻む(csv_import・admin が実行者)
+                            db.add(models.TaskAssigneeHistory(task_id=task_obj.id, old_assigned_to=task_obj.assigned_to, new_assigned_to=new_val,
+                                                              changed_at=now_jst_naive(), changed_by=current_user.id, change_source="csv_import"))
                         setattr(task_obj, attr, new_val)
                         changed = True
                 if changed:
@@ -341,6 +347,8 @@ async def import_csv_data(
 
     updated_tasks = len(updated_task_ids)
     db.commit()
+    from ..utils.project_events import notify_projects_created
+    notify_projects_created(new_projects, "csv_import")   # 旗 off 既定=何も飛ばさぬ
 
     return {
         "message": "CSVインポートが完了しました",
@@ -441,6 +449,7 @@ TABLE_MODEL_MAP = {
     "projects": models.Project,
     "tasks": models.Task,
     "task_status_history": models.TaskStatusHistory,
+    "task_assignee_history": models.TaskAssigneeHistory,   # cmd_820 (e): 丸ごと復元で履歴が空にならぬよう対応表へ(㉜)
     "events": models.Event,
     "groups": models.Group,
     "user_groups": models.UserGroup,

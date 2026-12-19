@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, ForeignKey, Integer, String, DateTime, Float, Text, Enum, JSON, UniqueConstraint
+from sqlalchemy import Boolean, Column, ForeignKey, Integer, String, DateTime, Float, Text, Enum, JSON, UniqueConstraint, Index
 from sqlalchemy.orm import relationship, Mapped, mapped_column, selectinload
 import enum
 from typing import List, Optional, Dict, Any
@@ -137,8 +137,8 @@ class Project(Base):
     priority: Mapped[Optional[ProjectPriority]] = mapped_column()
     display_status: Mapped[str] = mapped_column(String, default='online', index=True)
     color: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-    created_at: Mapped[Optional[datetime]] = mapped_column()
-    updated_at: Mapped[Optional[datetime]] = mapped_column()
+    created_at: Mapped[Optional[datetime]] = mapped_column(default=now_jst_naive)   # cmd_820 (d): 新設時に入る(既存行は NULL のまま・DDL 不変)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(default=now_jst_naive)   # onupdate は足さぬ(crud.update_project が自分で入れる)
     client_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, unique=True, index=True)
     phase: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # cmd_817 R50: フェーズの印(自由記述の短い語・語彙は固定せぬ・未設定=NULL)
 
@@ -500,6 +500,7 @@ class Meeting(Base):
 
 class Decision(Base):
     __tablename__ = "decisions"
+    __table_args__ = (Index("uq_decisions_source_client_request", "source", "client_request_id", unique=True),)   # cmd_820 (e): NULL は衝突せぬ(既存行は NULL)
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     meeting_id: Mapped[Optional[int]] = mapped_column(ForeignKey("meetings.id"), nullable=True)
@@ -509,6 +510,12 @@ class Decision(Base):
     project_id: Mapped[Optional[int]] = mapped_column(ForeignKey("projects.id"), index=True, nullable=True)
     shot_id: Mapped[Optional[int]] = mapped_column(ForeignKey("shots.id", ondelete="SET NULL"), nullable=True, index=True)
     task_id: Mapped[Optional[int]] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True, index=True)
+    # cmd_820 (e)/§22: 外から受ける決定の出典・冪等・記録者(全て NULL 可・既存行は NULL=議事録の解析由来)。既存表ゆえ db_auto_migrate の ALTER が必須
+    source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    source_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    client_request_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    recorded_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)   # 素の整数(FK なし)
+    created_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
     meeting: Mapped[Optional["Meeting"]] = relationship("Meeting")
     project: Mapped[Optional["Project"]] = relationship("Project")
@@ -632,10 +639,13 @@ class Retake(Base):
     # cmd_815 R07: 受領(作業側が明示して返した時だけ書く。GET では付けぬ)
     acknowledged_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
     acknowledged_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 素の整数(FK無し)
-    # cmd_817 ⑦: 1 FB=1 カードの直リンク2種+個別サムネ(任意・http(s) のみ・既存行は NULL。reference_url は従前の1本のまま)
-    qc_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)         # Score の QC の直リンク
+    # cmd_817 ⑦: 1 FB=1 カードの MP4 直リンクと個別サムネ(任意・http(s) のみ・既存行は NULL)。
+    # Score QC ページの直リンクは既存の reference_url を使う(足軽1号の対応表 817_card_map.md の結論・専用欄は重ねぬ)。
     video_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)      # MP4 の直リンク
     thumbnail_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # この FB の個別サムネ(shot.thumbnail_url はカット単位で別)
+    # cmd_818 ③: 名義(合意記録の from_label と同じ流儀)。記録者(created_by)は実在の人のまま・名義だけ Casper 等と明記する自由記述。
+    # 利用者行は作らぬ。既存行は NULL(=名義なし)。
+    from_label: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
     timecodes: Mapped[List["RetakeTimecode"]] = relationship("RetakeTimecode", back_populates="retake", cascade="all, delete-orphan")
 
@@ -916,3 +926,99 @@ class ConsensusRecordHistory(Base):
     change_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
 
     record: Mapped["ConsensusRecord"] = relationship("ConsensusRecord", back_populates="history")
+
+
+class ProjectPost(Base):
+    """cmd_818 ①②: 案件単位の人の投稿(追加のみの新表・既存の表/行/口は不変)。
+    人が案件(任意で task・カット)に自由に書く投稿と、shot に紐付かぬ FB(kind=fb)の受け皿。
+    案件・task・shot・利用者への参照は素の整数(FK無し・既存行/削除に依存せぬ)。名義(from_label)は合意記録・リテイクと同じ流儀で、
+    記録者(posted_by)は実在の人のまま。閲覧は殿の裁定2(当事者・記録者・案件 PM 以上)に合わせる(routers/project_posts.py)。"""
+    __tablename__ = "project_posts"
+    __table_args__ = (
+        UniqueConstraint('source', 'client_request_id', name='uq_project_post_source_client_request'),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    project_id: Mapped[int] = mapped_column(Integer, index=True)
+    task_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    shot_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    parent_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)  # 返信の親(同じ案件の投稿)
+    kind: Mapped[str] = mapped_column(String(50), default="comment", index=True)           # comment | fb | decision | …(小文字の短い語)
+    body: Mapped[str] = mapped_column(Text)
+    title: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)                # cmd_820 (b): 題・要旨(任意)。既存表ゆえ db_auto_migrate の ALTER が必須
+    from_label: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)           # 名義(例 Casper)。利用者行は作らぬ
+    posted_by: Mapped[int] = mapped_column(Integer, index=True)                             # 記録者(実在の利用者 id・名義が Casper でも人)
+    to_user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)   # 宛先(当事者・任意)
+    source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, default="manual")  # manual | casper | client_fb | …
+    client_request_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)   # 冪等の鍵: (source, client_request_id) で一意
+    source_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # --- kind=fb(shot に紐付かぬ先方FB・1 FB=1 カード)用。Retake の同名欄と揃える(全て任意) ---
+    client_fb_ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
+    reference_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    video_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    thumbnail_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    attachments: Mapped[Optional[str]] = mapped_column(Text, nullable=True)                 # JSON文字列(参照のみ・本体は持たぬ)
+    received_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=now_jst_naive, index=True)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+
+
+class ProjectRoom(Base):
+    """cmd_820 (a)/§1: 案件と外部の部屋(Chatwork/Slack/Discord 等)の対応(所在=種類+id のみ・本文は持たぬ・FK なし)。"""
+    __tablename__ = "project_rooms"
+    __table_args__ = (
+        Index("uq_project_rooms_project_kind_room", "project_id", "room_kind", "room_id", unique=True),
+        Index("ix_project_rooms_kind_room", "room_kind", "room_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    room_kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    room_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    display_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    created_by: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(nullable=False, default=now_jst_naive)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+
+
+class ProjectPostRead(Base):
+    """cmd_820 (c)/§11: 人×案件に最終既読の投稿 id を 1 行(FK なし)。"""
+    __tablename__ = "project_post_reads"
+    __table_args__ = (Index("uq_project_post_reads_user_project", "user_id", "project_id", unique=True),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    last_read_post_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_read_at: Mapped[datetime] = mapped_column(nullable=False, default=now_jst_naive)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+
+
+class ProjectPostFile(Base):
+    """cmd_820 (c)/§12: 案件投稿の添付の本体の台帳(旗 PROJECT_POST_FILES_ENABLED=off の間は行は作られぬ)。本体は /static の外・uuid 名。"""
+    __tablename__ = "project_post_files"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    stored_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    original_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    content_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(nullable=False, default=now_jst_naive)
+
+
+class TaskAssigneeHistory(Base):
+    """cmd_820 (e)/§21: task の担当変更の履歴(既存行なし・以後の変更のみ・FK なし=task/user の削除に依存せぬ)。"""
+    __tablename__ = "task_assignee_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    old_assigned_to: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    new_assigned_to: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    changed_at: Mapped[datetime] = mapped_column(default=now_jst_naive, index=True)
+    changed_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    change_source: Mapped[str] = mapped_column(String(50), nullable=False, default="manual")
+    ref: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)

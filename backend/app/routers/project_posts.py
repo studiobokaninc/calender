@@ -255,6 +255,8 @@ async def list_posts(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     after_id: Optional[int] = Query(None, description="この id より後の投稿のみ(既読位置の続きを 1 呼びで取る用。order=asc と併用)"),
+    fields: str = Query("basic", pattern="^(basic|extended)$", description="basic(既定・従来の欄のみ)|extended(cmd_822: ball/ball_label/ball_by/ball_at/awaiting_reply を足す)"),
+    check_attachments: int = Query(0, ge=0, le=1, description="cmd_822 ②: 1=attachments_check(と本体の files[].present)を足す(旗 ATTACHMENT_FS_CHECK_ENABLED が on の時のみ検べる・limit は 50 に切詰め)"),
     db: Session = Depends(get_db),
     current_user: Optional[models.User] = Depends(_c._consensus_reader),
 ):
@@ -285,8 +287,13 @@ async def list_posts(
     if until is not None:
         q = q.filter(M.created_at < until)
     q = q.order_by(M.created_at.asc(), M.id.asc()) if order == "asc" else q.order_by(M.created_at.desc(), M.id.desc())
+    limit_applied = False
+    if check_attachments == 1 and limit > 50:
+        limit, limit_applied = 50, True
     rows = q.offset(offset).limit(limit).all()
     _attach_files_info(db, rows)
+    if fields == "extended" or check_attachments == 1:
+        return _cmd822_extended_response(rows, fields == "extended", check_attachments == 1, limit_applied)
     return rows
 
 
@@ -349,16 +356,68 @@ def _after_create(db: Session, post) -> None:
             pass
 
 
+def _cmd822_extend_posts(posts, extended: bool, check: bool):
+    """cmd_822(F1=㉚): 新しい欄は fields=extended / check_attachments=1 の時のみ。既定の応答は不変。
+    ②: 参照の在否は index と state のみ。820 の本体は files[].present(realpath/stat は待ち時間の内側=check_stored_files)。"""
+    from .. import attachment_check as _ac
+    from .. import cut_status as _cs
+    from fastapi.encoders import jsonable_encoder
+    budget = None
+    meta = {}
+    if check:
+        if _ac.enabled():
+            budget = _ac.Budget()
+        else:
+            meta["attachments_check_status"] = "disabled"
+    out = []
+    for p in posts:
+        d = jsonable_encoder(ProjectPostOut.from_orm(p))
+        if extended:
+            d.update(_cs.card_fields_post(p))
+        if check:
+            d["attachments_check"] = _ac.check_card_attachments(p.attachments, budget) if budget is not None else None
+            if budget is not None and d.get("files"):
+                paths = []
+                for f in d["files"]:
+                    try:
+                        paths.append(str(_pf.stored_path(p.project_id, p.id, (getattr(p, "_stored_names", {}) or {})[f["id"]])))
+                    except Exception:
+                        paths.append("")
+                states = _ac.check_stored_files([x for x in paths if x], budget)
+                it = iter(states)
+                for f, pth in zip(d["files"], paths):
+                    st = next(it) if pth else "unchecked"
+                    f["present"] = True if st == "present" else (False if st == "absent" else None)
+        out.append(d)
+    if budget is not None:
+        meta["attachments_check_status"] = budget.status
+    return out, meta
+
+
+def _cmd822_extended_response(posts, extended: bool, check: bool, limit_applied: bool = False):
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+    items, meta = _cmd822_extend_posts(posts, extended, check)
+    if limit_applied:
+        meta["attachments_check_limit_applied"] = True
+    if meta:
+        return JSONResponse(content=jsonable_encoder({"items": items, **meta}))
+    return JSONResponse(content=jsonable_encoder(items))
+
+
 def _attach_files_info(db: Session, posts) -> None:
     """旗 on の時だけ、各投稿に files(id・name・content_type・size_bytes)を載せる。off は何もせぬ(応答は今と同じ)。"""
     if not _pf.enabled() or not posts:
         return
     ids = [p.id for p in posts]
     by = {}
+    stored = {}
     for f in db.query(models.ProjectPostFile).filter(models.ProjectPostFile.post_id.in_(ids)).order_by(models.ProjectPostFile.id.asc()).all():
         by.setdefault(f.post_id, []).append({"id": f.id, "name": f.original_name, "content_type": f.content_type, "size_bytes": f.size_bytes})
+        stored.setdefault(f.post_id, {})[f.id] = f.stored_name
     for p in posts:
         p.files = by.get(p.id, [])
+        p._stored_names = stored.get(p.id, {})   # cmd_822 ②: 在否の検査用(応答には出さぬ)
 
 
 # ---- cmd_820 (c): 人ごと・案件ごとの既読位置(本人の分のみ・JWT のみ・Casper 経路は不可) -----------------------------------------
@@ -447,6 +506,8 @@ async def put_read_position(body: ReadPositionPut, db: Session = Depends(get_db)
 @router.get("/{post_id}", response_model=ProjectPostOut)
 async def get_post(
     post_id: int,
+    fields: str = Query("basic", pattern="^(basic|extended)$", description="basic(既定)|extended(cmd_822: ball 系の欄を足す)"),
+    check_attachments: int = Query(0, ge=0, le=1, description="cmd_822 ②: 1=attachments_check と files[].present を足す(旗 on の時のみ検べる)"),
     db: Session = Depends(get_db),
     current_user: Optional[models.User] = Depends(_c._consensus_reader),
 ):
@@ -456,6 +517,11 @@ async def get_post(
     if not _can_view(db, current_user, post):
         raise HTTPException(status_code=403, detail="この投稿の閲覧権がありません(当事者・記録者・案件の PM 以上のみ)")
     _attach_files_info(db, [post])
+    if fields == "extended" or check_attachments == 1:
+        from fastapi.encoders import jsonable_encoder
+        from fastapi.responses import JSONResponse
+        items, meta = _cmd822_extend_posts([post], fields == "extended", check_attachments == 1)
+        return JSONResponse(content=jsonable_encoder({**items[0], **meta}))
     return post
 
 

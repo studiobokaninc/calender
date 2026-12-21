@@ -39,3 +39,5 @@ backend/data/
 /scratch
 backend/scratch
 /request
+# エージェントの試験はコミットせぬ(殿命 2026-12-21)
+backend/app/tests/

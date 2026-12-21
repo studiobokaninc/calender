@@ -128,10 +128,18 @@ def decode_cursor(cursor: str) -> Tuple[str, str, int]:
         v, at, typ, i = raw.split("|")
         if v != "v1":
             raise ValueError
-        datetime.fromisoformat(at)
+        if at != "":   # 空=時刻不明の行(include_undated)の位置。最も古い側
+            datetime.fromisoformat(at)
         return at, typ, int(i)
     except (ValueError, UnicodeError, binascii.Error):
         raise HTTPException(status_code=400, detail="cursor が不正です。next_cursor の値をそのまま指定してください。")
+
+
+def _undated_task_item(t) -> Dict[str, Any]:
+    """作成時刻が空の task の task_created(include_undated 時のみ)。at=null・time_unknown=true。時刻を推して埋めぬ。"""
+    return {"at": None, "type": "task_created", "source_id": t.id, "actor_user_id": None, "title": _clip(t.name, _CLIP_TITLE),
+            "summary": _clip(f"状態={_val(t.status)} 担当={t.assigned_to}", _CLIP_SUMMARY), "task_id": t.id, "shot_id": t.shot_id,
+            "ref": {"assigned_to": t.assigned_to}, "time_unknown": True}
 
 
 def _item(at, typ, sid, *, actor=None, title=None, summary=None, task_id=None, shot_id=None, ref=None) -> Optional[Dict[str, Any]]:
@@ -155,10 +163,12 @@ def _rng(col, since, until, include_future, now):
 
 def collect_items(db: Session, project_id: int, types: Optional[Iterable[str]], since: Optional[datetime],
                   until: Optional[datetime], include_future: bool, now: datetime,
-                  consensus_filter=None, post_filter=None, dm_filter=None, dm_since: Optional[datetime] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+                  consensus_filter=None, post_filter=None, dm_filter=None, dm_since: Optional[datetime] = None,
+                  include_undated: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
     """案件の時系列の全行(未整列)と、走査上限に達した源の名を返す。読むだけ。
     consensus_filter: 合意記録の閲覧の絞り(SQL 条件)があれば渡す(CONSENSUS_VIEW_PARTIES_ONLY 等に追従)。
     post_filter: 案件単位の投稿(project_post)の閲覧の絞り(同じ仕組み・SQL 条件)。
+    include_undated: True の時だけ、作成時刻が空の task を at=null の task_created として足す(since/until 指定時は足さぬ=範囲に入るか決められぬ)。
     dm_filter: task の DM(task_dm)の閲覧の絞り(SQL 条件=当事者のみ)。None=載せぬ(旗 off・識別の無い読み手)。dm_since=切り替え時刻(これ以後のみ)。"""
     # types=None のみ「全種」。空の並び(名指しが全て外された時など)は空の結果(空を全種と取り違えて合意の行を漏らさぬ)
     want = set(TIMELINE_TYPES) if types is None else set(types)
@@ -191,6 +201,9 @@ def collect_items(db: Session, project_id: int, types: Optional[Iterable[str]], 
         q = db.query(M.Task).filter(M.Task.project_id == project_id, *_rng(M.Task.created_at, since, until, include_future, now))
         run("task_created", q, lambda t: _item(t.created_at, "task_created", t.id, title=t.name, summary=f"状態={_val(t.status)} 担当={t.assigned_to}",
                                                 task_id=t.id, shot_id=t.shot_id, ref={"assigned_to": t.assigned_to}))
+    if include_undated and "task_created" in want and since is None and until is None:
+        q = db.query(M.Task).filter(M.Task.project_id == project_id, M.Task.created_at.is_(None))
+        run("task_created_undated", q, _undated_task_item)
     if "task_status" in want and task_ids:
         q = db.query(M.TaskStatusHistory, M.Task.name).join(M.Task, M.Task.id == M.TaskStatusHistory.task_id).filter(
             M.Task.project_id == project_id, *_rng(M.TaskStatusHistory.changed_at, since, until, include_future, now))
@@ -300,7 +313,7 @@ def collect_items(db: Session, project_id: int, types: Optional[Iterable[str]], 
 def build_timeline(items: List[Dict[str, Any]], truncated_sources: List[str], order: str, limit: int, cursor: Optional[str]) -> Dict[str, Any]:
     """整列・頁送り。順は (at, type, source_id) の全順序(order=desc が既定=新しい順)。"""
     desc = order == "desc"
-    key = lambda x: (x["at"], x["type"], x["source_id"])
+    key = lambda x: (x["at"] or "", x["type"], x["source_id"])   # 時刻不明(at=null)は "" =どの時刻より古い側
     items.sort(key=key, reverse=desc)
     counts: Dict[str, int] = {}
     for x in items:
@@ -363,6 +376,12 @@ def add_extended_fields(db: Session, items: List[Dict[str, Any]]) -> None:
     for t in ("retake_created", "retake_acknowledged", "retake_closed"):
         if by.get(t):
             load(t, M.Retake, by[t])
+    # 注釈画像(paint_image)は Retake でなく RetakeTimecode の列。本体(大きい)は読まず、在る行の retake_id だけ引く
+    painted: set = set()
+    rk_ids = [i for t in ("retake_created", "retake_acknowledged", "retake_closed") for i in by.get(t, [])]
+    if rk_ids:
+        TC = M.RetakeTimecode
+        painted = {r[0] for r in db.query(TC.retake_id).filter(TC.retake_id.in_(set(rk_ids)), TC.paint_image.isnot(None), TC.paint_image != "").distinct().all()}
     if by.get("decision"):
         load("decision", M.Decision, by["decision"])
     if by.get("asset"):
@@ -390,7 +409,7 @@ def add_extended_fields(db: Session, items: List[Dict[str, Any]]) -> None:
             ext = r.source == "client_fb"
             x["origin"] = {"kind": "client_fb" if ext else "calendar", "place": "retake", "ref": r.client_fb_ref}
             x["role"] = "external" if ext else "internal"
-            x["has_attachment"] = bool(_has_json_list(r.attachments) or r.video_url or r.paint_image)
+            x["has_attachment"] = bool(_has_json_list(r.attachments) or r.video_url or r.id in painted)
         elif typ == "consensus" and r is not None:
             src = r.source or "manual"
             x["origin"] = {"kind": src, "place": "consensus", "ref": r.source_ref}

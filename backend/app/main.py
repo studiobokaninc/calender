@@ -59,6 +59,7 @@ from .routers import (
     consensus as consensus_router,
     project_posts as project_posts_router,
     project_rooms as project_rooms_router,
+    cut_status as cut_status_router,
     decisions as decisions_router,
     morning_digest as morning_digest_router,
 )
@@ -307,6 +308,8 @@ app.include_router(project_posts_router.router)  # cmd_818 ①②: /api/project-
 app.include_router(decisions_router.router)  # cmd_820 (e): POST /api/decisions(旗 DECISION_INGEST_ENABLED 既定 off=404)
 app.include_router(project_rooms_router.router)  # cmd_820 (a): /api/project-rooms(案件と外部の部屋の対応・所在のみ)
 app.include_router(project_rooms_router.readonly_router)  # cmd_820 (a): /api/readonly/projects/{id}/rooms・/api/readonly/project-rooms
+app.include_router(cut_status_router.router)  # cmd_822: /api/cut-status/ball・/submissions(旗 CUT_STATUS_WRITE_ENABLED 既定 off=404)
+app.include_router(cut_status_router.readonly_router)  # cmd_822: GET /api/readonly/projects/{id}/cut-status(読取のみ)
 app.include_router(morning_digest_router.router)  # cmd_816 R47: /api/morning-digest (読取専用)
 
 app.include_router(chat_router.router, tags=["Chat"])

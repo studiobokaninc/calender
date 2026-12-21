@@ -647,6 +647,11 @@ class Retake(Base):
     # 利用者行は作らぬ。既存行は NULL(=名義なし)。
     from_label: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
+    # --- cmd_822 ①: 球の所在(worker|internal_review|client・NULL=不明)。最後の変更者・時刻のみ(履歴は持たぬ)。素の整数・FKなし ---
+    ball: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    ball_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ball_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+
     timecodes: Mapped[List["RetakeTimecode"]] = relationship("RetakeTimecode", back_populates="retake", cascade="all, delete-orphan")
 
 class RetakeTimecode(Base):
@@ -743,6 +748,15 @@ class Delivery(Base):
     memo: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(default=now_jst_naive)
+
+    # --- cmd_822 ①: 球の所在(worker|internal_review|client・NULL=不明)。最後の変更者・時刻のみ(履歴は持たぬ)。素の整数・FKなし ---
+    ball: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    ball_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ball_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    # cmd_822 ③: 提出の版・対応 Asset(実在検査のみ・FKなし)・出荷した日時(人の申告)。NULL=不明。
+    version: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    asset_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    shipped_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
 class DirectMessage(Base):
     __tablename__ = "direct_messages"
@@ -961,6 +975,10 @@ class ProjectPost(Base):
     received_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=now_jst_naive, index=True)
     updated_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    # --- cmd_822 ①: 球の所在(worker|internal_review|client・NULL=不明)。最後の変更者・時刻のみ(履歴は持たぬ)。素の整数・FKなし ---
+    ball: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    ball_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ball_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
 
 class ProjectRoom(Base):

@@ -6,6 +6,8 @@ from typing import Optional
 
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from .. import models, schemas, retake_lifecycle
@@ -386,9 +388,16 @@ def list_readonly_retakes(
     project_id: Optional[int] = Query(default=None, description="cmd_809 R11: 案件単位で絞る(カットの所属で判定)"),
     status: Optional[str] = Query(default=None),
     unacknowledged_days: Optional[int] = Query(default=None, ge=0, description="cmd_815 R07: 未受領(closed でない)のまま N 日以上経ったものだけ"),
+    fields: str = Query(default="basic", description="basic(既定・従来の欄のみ)|extended(cmd_822: ball/ball_label/ball_by/ball_at/awaiting_reply を各行へ足す)"),
+    check_attachments: int = Query(default=0, ge=0, le=1, description="cmd_822 ②: 1=各行に attachments_check を足す(旗 ATTACHMENT_FS_CHECK_ENABLED が on の時のみ検べる・検べた一覧は limit を 50 に切詰め)"),
     _: None = Depends(verify_readonly_token),
     db: Session = Depends(get_db),
 ):
+    if fields not in ("basic", "extended"):
+        raise HTTPException(status_code=400, detail="fields は basic|extended のいずれか")
+    limit_applied = False
+    if check_attachments == 1 and limit > 50:
+        limit, limit_applied = 50, True
     q = db.query(models.Retake)
     if unacknowledged_days is not None:
         q = q.filter(*retake_lifecycle.unacknowledged_filter(unacknowledged_days))
@@ -401,20 +410,58 @@ def list_readonly_retakes(
     total, rows, next_cursor = page_rows(q, models.Retake.id, [models.Retake.created_at.desc(), models.Retake.id.desc()], limit, offset, cursor)
     retake_lifecycle.attach_derived(db, rows)
     items = [schemas.ReadonlyRetake.from_orm(r) for r in rows]
+    if fields == "extended" or check_attachments == 1:
+        items, meta = _cmd822_extend_retakes(rows, items, fields == "extended", check_attachments == 1)
+        if limit_applied:
+            meta["attachments_check_limit_applied"] = True
+        return JSONResponse(content=jsonable_encoder({"total": total, "limit": limit, "offset": offset, "items": items,
+                                                      "next_cursor": next_cursor, **meta}))
     return schemas.ReadonlyListResponse(total=total, limit=limit, offset=offset, items=items, next_cursor=next_cursor)
 
 
-@router.get("/retakes/{retake_id}", response_model=schemas.ReadonlyRetake)
+def _cmd822_extend_retakes(rows, items, extended: bool, check: bool):
+    """cmd_822(F1=㉚): 新しい欄は fields=extended / check_attachments=1 の時のみ。既定(basic)の応答は 1 字も変えぬ。"""
+    from .. import attachment_check as _ac
+    from .. import cut_status as _cs
+    budget = None
+    meta = {}
+    if check:
+        if _ac.enabled():
+            budget = _ac.Budget()
+        else:
+            meta["attachments_check_status"] = "disabled"
+    out = []
+    for r, it in zip(rows, items):
+        d = jsonable_encoder(it)
+        if extended:
+            d.update(_cs.card_fields_retake(r))
+        if check:
+            d["attachments_check"] = _ac.check_card_attachments(r.attachments, budget) if budget is not None else None
+        out.append(d)
+    if budget is not None:
+        meta["attachments_check_status"] = budget.status
+    return out, meta
+
+
+@router.get("/retakes/{retake_id}", response_model=None)
 def get_readonly_retake(
     retake_id: int,
+    fields: str = Query(default="basic", description="basic(既定)|extended(cmd_822: ball 系の欄を足す)"),
+    check_attachments: int = Query(default=0, ge=0, le=1, description="cmd_822 ②: 1=attachments_check を足す(旗 on の時のみ検べる)"),
     _: None = Depends(verify_readonly_token),
     db: Session = Depends(get_db),
 ):
     row = db.query(models.Retake).filter(models.Retake.id == retake_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="Retake not found")
+    if fields not in ("basic", "extended"):
+        raise HTTPException(status_code=400, detail="fields は basic|extended のいずれか")
     retake_lifecycle.attach_derived(db, [row])
-    return schemas.ReadonlyRetake.from_orm(row)
+    out = schemas.ReadonlyRetake.from_orm(row)
+    if fields == "extended" or check_attachments == 1:
+        items, meta = _cmd822_extend_retakes([row], [out], fields == "extended", check_attachments == 1)
+        return JSONResponse(content=jsonable_encoder({**items[0], **meta}))
+    return out
 
 
 # ---- Assets ----
@@ -630,6 +677,7 @@ def get_project_timeline(
     cursor: Optional[str] = Query(default=None, description="続きから。直前の応答の next_cursor をそのまま指定"),
     include_future: bool = Query(default=False, description="未来の予定(events)も含める。既定は今まで"),
     legend: bool = Query(default=False, description="種類の説明と『載らぬ物』の一覧を応答に付ける"),
+    include_undated: bool = Query(default=False, description="作成時刻が空の task を at=null・time_unknown=true の task_created として最も古い側の末尾へ足す(既定 off・since/until 指定時は足さぬ・推した時刻で埋めぬ)"),
     fields: str = Query(default="basic", description="basic(既定・従来の欄のみ)|extended(origin/role/via_machine/has_attachment/version を各行へ足す)"),
     viewer: Optional[models.User] = Depends(_timeline_viewer),
     db: Session = Depends(get_db),
@@ -663,7 +711,7 @@ def get_project_timeline(
     from ..timezone import now_jst_naive
     items, trunc = project_timeline.collect_items(
         db, project_id, wanted, _parse_updated_since(since), _parse_updated_since(until), include_future, now_jst_naive(), consensus_filter, post_filter,
-        dm_filter, project_timeline.task_dm_since())
+        dm_filter, project_timeline.task_dm_since(), include_undated)
     out = project_timeline.build_timeline(items, trunc, order, limit, cursor)
     out["project_id"] = project_id
     if fields == "extended":

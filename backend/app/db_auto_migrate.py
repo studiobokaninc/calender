@@ -87,6 +87,9 @@ PROJECT_POSTS_DDL = [
         received_at DATETIME,
         created_at DATETIME NOT NULL,
         updated_at DATETIME,
+        ball VARCHAR(20),
+        ball_by INTEGER,
+        ball_at DATETIME,
         CONSTRAINT uq_project_post_source_client_request UNIQUE (source, client_request_id)
     )""",
 ] + [f"CREATE INDEX IF NOT EXISTS ix_project_posts_{c} ON project_posts({c})"
@@ -125,6 +128,35 @@ def _migrate_cmd820(cursor):
             cursor.execute(stmt)
         except sqlite3.OperationalError as e:
             print(f"cmd_820: 索引の作成を飛ばしました({e}): {stmt[:80]}")
+
+
+# cmd_822: 球の所在(retakes/project_posts/deliveries)・Delivery の版/asset/出荷日。全て NULL 可・FK なし・DEFAULT なし・既存行不変(バックフィルせぬ)。
+CMD822_ADD_COLUMNS = [
+    ("retakes",       "ball",       "VARCHAR(20)"),
+    ("retakes",       "ball_by",    "INTEGER"),
+    ("retakes",       "ball_at",    "DATETIME"),
+    ("project_posts", "ball",       "VARCHAR(20)"),
+    ("project_posts", "ball_by",    "INTEGER"),
+    ("project_posts", "ball_at",    "DATETIME"),
+    ("deliveries",    "ball",       "VARCHAR(20)"),
+    ("deliveries",    "ball_by",    "INTEGER"),
+    ("deliveries",    "ball_at",    "DATETIME"),
+    ("deliveries",    "version",    "VARCHAR(50)"),
+    ("deliveries",    "asset_id",   "INTEGER"),
+    ("deliveries",    "shipped_at", "DATETIME"),
+]
+
+
+def _migrate_cmd822(cursor):
+    """cmd_822 の追加列(冪等)。表が無い(PRAGMA が空)なら ALTER せぬ(create_all が後で揃える)。1 列の失敗は明記して続ける。"""
+    for table, col, ddl in CMD822_ADD_COLUMNS:
+        cursor.execute(f"PRAGMA table_info({table})")
+        cols = {row[1] for row in cursor.fetchall()}
+        if cols and col not in cols:
+            try:
+                cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            except sqlite3.OperationalError as e:
+                print(f"cmd_822: 列の追加に失敗しました({table}.{col}: {e})")
 
 
 def check_and_migrate_db():
@@ -1043,6 +1075,7 @@ def check_and_migrate_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS ix_consensus_record_history_changed_at ON consensus_record_history(changed_at)")
 
         _migrate_cmd820(cursor)   # cmd_820: 案件の部屋・既読・添付・担当履歴・project_posts.title・decisions の出典列
+        _migrate_cmd822(cursor)   # cmd_822: 球の所在・Delivery の版/asset/出荷日(追加のみ)
         conn.commit()
         print("Score 関連テーブルの確認・作成を完了しました。")
 

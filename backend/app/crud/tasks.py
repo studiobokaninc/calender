@@ -787,7 +787,8 @@ def create_task(db: Session, task: schemas.TaskCreate) -> models.Task:
         phases=task.phases or [],
         deliverables=task.deliverables or "",
         check_items=task.check_items or [],
-        completed_at=now_jst_naive() if init_status_val.lower() in _COMPLETED_STATUSES else None
+        completed_at=now_jst_naive() if init_status_val.lower() in _COMPLETED_STATUSES else None,
+        created_at=now_jst_naive(),  # cmd_821 ③: 新設時に作成時刻を入れる(API/MCP/チャット/議事録タスクは全てここを通る・既存行は埋め直さぬ)
     )
     db.add(db_task)
     if db_task.due_date and db_task.project_id:

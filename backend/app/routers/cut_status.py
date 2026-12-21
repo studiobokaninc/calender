@@ -1,0 +1,352 @@
+"""cmd_822: 球の所在(作業側/社内確認/先方)・『返答待ち』・次の版/前回出荷の版の口。
+
+- 書込 `/api/cut-status/ball`・`/api/cut-status/submissions`: 旗 CUT_STATUS_WRITE_ENABLED(既定 off=404=口の存在を出さぬ)。
+  記録者は consensus と同じ解決(JWT、または CASPER_WRITE_TOKEN+X-Actor-User-Id)。許す人=admin か対象の案件の PM・Lead 以上
+  (名乗った人の役職で見る・書込鍵だけでは通らぬ)。task.status 等へは連動せぬ(読む側で導くのみ)。
+- 読取 `GET /api/readonly/projects/{project_id}/cut-status`: 旗なし(追加のみ・新しい口)。認可と閲覧の絞りは timeline と同じ。
+"""
+import logging
+import re
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from .. import attachment_check as _ac
+from .. import cut_status as cs
+from .. import models
+from ..database import get_db
+from ..timezone import now_jst_naive
+from . import consensus as _c
+from .readonly import _timeline_viewer
+from .score import _env_on, _normalize_asset_version, _require_project_member
+
+logger = logging.getLogger(__name__)
+
+
+def _write_gate():
+    """旗 off の間は口の存在を出さぬ(auth より先に評価される=ルーターの dependencies)。"""
+    if not _env_on("CUT_STATUS_WRITE_ENABLED"):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+router = APIRouter(prefix="/api/cut-status", tags=["cut-status"], dependencies=[Depends(_write_gate)])
+readonly_router = APIRouter(tags=["cut-status"])
+
+
+# ---- 書込の共通 -----------------------------------------------------------------------------------------------------
+
+def _may_write(db: Session, actor: "_c._Actor", project_id: Optional[int]) -> bool:
+    """admin、または対象の案件の PM・Lead 以上(名乗った人の役職で見る)。案件が解けぬ(None)なら admin のみ。"""
+    u = db.query(models.User).filter(models.User.id == actor.user_id).first()
+    if u is None or not u.is_active:
+        return False
+    if u.role == "admin":
+        return True
+    return _c._is_pm_or_above(db, u.id, project_id) if project_id else False
+
+
+def _relay_log(actor, what: str, target: str, ident) -> None:
+    logger.info("cut-status %s: actor=%s target=%s id=%s trusted=%s", what, actor.user_id, target, ident, actor.trusted)
+
+
+class BallBody(BaseModel):
+    target: str = Field(..., description="retake | post | delivery")
+    id: int
+    ball: Optional[str] = Field(None, description="worker | internal_review | client | null(=不明に戻す)")
+    note: Optional[str] = Field(None, max_length=500, description="記録のみ(ログに残す・保存はせぬ)")
+
+
+class SubmissionBody(BaseModel):
+    task_id: int
+    version: str = Field(..., min_length=1, max_length=200)
+    shipped_at: Optional[datetime] = None
+    asset_id: Optional[int] = None
+    ball: Optional[str] = None
+    memo: Optional[str] = Field(None, max_length=4000)
+
+
+def _clean_ball(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    s = v.strip().lower()
+    if not s:
+        return None            # 空は NULL(不明)に正規化
+    if s not in cs.BALLS:
+        raise _c._unprocessable(f"ball は {list(cs.BALLS)} のいずれか(または null)で指定してください")
+    return s
+
+
+def _delivery_out(d) -> dict:
+    return {
+        "id": d.id, "task_id": d.task_id, "status": d.status, "qc_status": d.qc_status, "memo": d.memo,
+        "created_by": d.created_by, "created_at": d.created_at,
+        "version": d.version, "asset_id": d.asset_id, "shipped_at": d.shipped_at, **cs.ball_fields(d),
+    }
+
+
+@router.post("/ball")
+async def set_ball(
+    body: BallBody,
+    db: Session = Depends(get_db),
+    actor: "_c._Actor" = Depends(_c.get_consensus_actor),
+):
+    _c._require_active_user(db, actor.user_id, "記録者", required=True)
+    target = (body.target or "").strip().lower()
+    ball = _clean_ball(body.ball)
+    if target == "retake":
+        row = db.query(models.Retake).filter(models.Retake.id == body.id).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="リテイクが見つかりません")
+        shot = db.query(models.Shot).filter(models.Shot.id == row.shot_id).first() if row.shot_id else None
+        project_id = shot.project_id if shot else None
+    elif target == "post":
+        row = db.query(models.ProjectPost).filter(models.ProjectPost.id == body.id).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="投稿が見つかりません")
+        project_id = row.project_id
+    elif target == "delivery":
+        row = db.query(models.Delivery).filter(models.Delivery.id == body.id).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="提出が見つかりません")
+        task = db.query(models.Task).filter(models.Task.id == row.task_id).first()
+        project_id = task.project_id if task else None
+    else:
+        raise _c._unprocessable("target は retake | post | delivery のいずれかです")
+    if not _may_write(db, actor, project_id):
+        raise HTTPException(status_code=403, detail="球を書けるのは、案件の PM・Lead 以上か管理者のみです")
+    if target == "retake" and row.status == "closed":
+        raise HTTPException(status_code=409, detail="closed のリテイクの球は書き換えられません")
+    changed = (row.ball != ball)
+    if changed:
+        now = now_jst_naive()
+        row.ball, row.ball_by, row.ball_at = ball, actor.user_id, now
+        if target in ("retake", "post"):
+            row.updated_at = now
+        db.commit()
+        db.refresh(row)
+        _relay_log(actor, "ball", target, body.id)
+    out = {"target": target, "id": body.id, "project_id": project_id, "changed": changed, **cs.ball_fields(row)}
+    if target == "retake":
+        out["awaiting_reply"] = cs.card_awaiting_reply(row.status, row.ball)
+    elif target == "post":
+        out["awaiting_reply"] = cs.card_awaiting_reply(None, row.ball)
+    return out
+
+
+_BAD_VERSION_RE = re.compile(r"[/\\:\x00-\x1f\x7f]")
+
+
+@router.post("/submissions")
+async def record_submission(
+    body: SubmissionBody,
+    response: Response,
+    db: Session = Depends(get_db),
+    actor: "_c._Actor" = Depends(_c.get_consensus_actor),
+):
+    _c._require_active_user(db, actor.user_id, "記録者", required=True)
+    task = db.query(models.Task).filter(models.Task.id == body.task_id).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="task が見つかりません")
+    if not _may_write(db, actor, task.project_id):
+        raise HTTPException(status_code=403, detail="提出を記録できるのは、案件の PM・Lead 以上か管理者のみです")
+    version = (body.version or "").strip()
+    if not version or len(version) > 50:
+        raise _c._unprocessable("version は 1〜50 字で指定してください")
+    if _BAD_VERSION_RE.search(version) or ".." in version or version.lower().startswith("http"):
+        raise _c._unprocessable("version に URL・パス区切り・制御文字は使えません")
+    ball = _clean_ball(body.ball)
+    memo = _c._clean(body.memo)
+    if body.shipped_at is not None and body.shipped_at > now_jst_naive() + timedelta(days=1):
+        raise _c._unprocessable("shipped_at は未来にできません(猶予 1 日)")
+    if body.asset_id is not None:
+        asset = db.query(models.Asset).filter(models.Asset.id == body.asset_id).first()
+        if asset is None or asset.task_id != task.id:
+            raise _c._unprocessable("asset_id が存在しない、または同じ task の物ではありません")
+    norm = _normalize_asset_version(version)
+    for d in db.query(models.Delivery).filter(models.Delivery.task_id == task.id, models.Delivery.version.isnot(None)).all():
+        if _normalize_asset_version(d.version) == norm:
+            same = (d.shipped_at == body.shipped_at and d.asset_id == body.asset_id and d.ball == ball and (d.memo or None) == memo)
+            if not same:
+                raise HTTPException(status_code=409, detail="同じ task・同じ版の提出が、中身の異なる形で既に記録されています")
+            response.status_code = status.HTTP_200_OK
+            return _delivery_out(d)
+    now = now_jst_naive()
+    d = models.Delivery(
+        task_id=task.id, status="submitted", qc_status=None, memo=memo, created_by=actor.user_id, created_at=now,
+        version=version, asset_id=body.asset_id, shipped_at=body.shipped_at,
+        ball=ball, ball_by=actor.user_id if ball else None, ball_at=now if ball else None,
+    )
+    db.add(d)
+    db.commit()
+    db.refresh(d)
+    _relay_log(actor, "submission", "delivery", d.id)
+    response.status_code = status.HTTP_201_CREATED
+    return _delivery_out(d)
+
+
+# ---- 読取: カット単位の一枚 -------------------------------------------------------------------------------------------
+
+_SCAN_BATCH = 200
+_SCAN_LIMIT = 5000   # awaiting_reply=1 で絞る時に 1 リクエストで走査する task の上限(超えたら cursor で続き)
+
+
+def _shot_task_rows(db: Session, project_id: int, shot_id: Optional[int], shot_code: Optional[str], after_id: int, n: int):
+    q = (db.query(models.Task, models.Shot)
+         .join(models.Shot, models.Task.shot_id == models.Shot.id)
+         .filter(models.Task.project_id == project_id, models.Shot.is_deleted == False, models.Task.id > after_id))  # noqa: E712
+    if shot_id is not None:
+        q = q.filter(models.Shot.id == shot_id)
+    if shot_code:
+        q = q.filter(models.Shot.shot_code == shot_code)
+    return q.order_by(models.Task.id.asc()).limit(n).all()
+
+
+def _build_rows(db: Session, pairs, viewer, project_id: int, now: datetime, budget: Optional["_ac.Budget"]) -> List[dict]:
+    from . import consensus as _consensus
+    from . import project_posts as _pp
+    task_ids = [t.id for t, _ in pairs]
+    shot_ids = sorted({s.id for _, s in pairs})
+    deliveries: Dict[int, list] = {}
+    for d in db.query(models.Delivery).filter(models.Delivery.task_id.in_(task_ids)).all():
+        deliveries.setdefault(d.task_id, []).append(d)
+    retakes_by: Dict[int, list] = {}
+    for r in db.query(models.Retake).filter(models.Retake.task_id.in_(task_ids)).all():
+        retakes_by.setdefault(r.task_id, []).append(r)
+    posts_by: Dict[int, list] = {}
+    pq = db.query(models.ProjectPost).filter(models.ProjectPost.project_id == project_id, models.ProjectPost.task_id.in_(task_ids),
+                                              models.ProjectPost.kind == "fb")
+    if viewer is not None:
+        clause = _pp._visible_clause(db, viewer)
+        if clause is not None:
+            pq = pq.filter(clause)
+        posts = pq.all()
+    elif _consensus.parties_only_enabled():
+        posts = []          # 識別の無い読み手には案件の投稿を出さぬ(timeline と同じ)
+    else:
+        posts = pq.all()
+    for p in posts:
+        posts_by.setdefault(p.task_id, []).append(p)
+    status_times: Dict[int, List[datetime]] = {}
+    for tid, at in (db.query(models.TaskStatusHistory.task_id, models.TaskStatusHistory.changed_at)
+                    .filter(models.TaskStatusHistory.task_id.in_(task_ids),
+                            models.TaskStatusHistory.status.in_([models.TaskStatus.CLIENT_AP, models.TaskStatus.COMPLETED])).all()):
+        if at is not None:
+            status_times.setdefault(tid, []).append(at)
+    assets: Dict[tuple, list] = {}
+    for a in db.query(models.Asset).filter(models.Asset.task_id.in_(task_ids)).all():
+        assets.setdefault((a.shot_id, a.task_id), []).append(a)
+    out = []
+    for t, s in pairs:
+        raw_status = t.status.value if hasattr(t.status, "value") else t.status
+        rts = retakes_by.get(t.id, [])
+        open_r = [r for r in rts if r.status in cs.OPEN_STATUSES]
+        open_p = posts_by.get(t.id, [])
+        cards = ([{"kind": "retake", "id": r.id, "ball": r.ball} for r in open_r]
+                 + [{"kind": "post", "id": p.id, "ball": p.ball} for p in open_p])
+        fb_times = [(r.received_at or r.created_at) for r in rts if r.source == "client_fb"]
+        aw = cs.derive_awaiting(deliveries.get(t.id, []), cards, fb_times, status_times.get(t.id, []), now)
+        row = {
+            "shot_id": s.id, "shot_code": s.shot_code, "seq_code": s.seq_code,
+            "task_id": t.id, "task_name": t.name, "task_type": t.type, "task_status": raw_status,
+            "ball": _latest_delivery_ball(deliveries.get(t.id, [])),
+            **aw,
+            "version": cs.version_section(assets.get((s.id, t.id), []), deliveries.get(t.id, [])),
+            "open_cards": len(open_r) + len(open_p),
+        }
+        if budget is not None:
+            checks = []
+            for r in open_r:
+                checks.extend(_ac.check_card_attachments(r.attachments, budget) or [])
+            for p in open_p:
+                checks.extend(_ac.check_card_attachments(p.attachments, budget) or [])
+            row["attachments_summary"] = _ac.summarize(checks)
+        out.append(row)
+    return out
+
+
+def _latest_delivery_ball(deliveries: list) -> dict:
+    """最新の提出の球(提出が無ければ NULL=不明)。"""
+    if not deliveries:
+        return {"ball": None, "ball_label": cs.BALL_UNKNOWN_LABEL, "ball_by": None, "ball_at": None, "delivery_id": None}
+    d = max(deliveries, key=lambda x: (x.created_at or datetime.min, x.id))
+    return {**cs.ball_fields(d), "delivery_id": d.id}
+
+
+def _register_readonly():
+    @readonly_router.get("/api/readonly/projects/{project_id}/cut-status")
+    def get_project_cut_status(
+        project_id: int,
+        shot_id: Optional[int] = Query(default=None),
+        shot_code: Optional[str] = Query(default=None, description="カット名で絞る(管理 No=project.client_ref と併せて鍵にできる)"),
+        awaiting_reply: Optional[int] = Query(default=None, description="1=返答待ち(awaiting_reply=true)の行だけ"),
+        check_attachments: int = Query(default=0, ge=0, le=1, description="1=開いているカードの添付の在否の件数を足す(旗 ATTACHMENT_FS_CHECK_ENABLED が on の時のみ)"),
+        limit: int = Query(default=100, ge=1, le=200),
+        cursor: Optional[str] = Query(default=None, description="続きから。直前の応答の next_cursor をそのまま指定"),
+        viewer: Optional[models.User] = Depends(_timeline_viewer),
+        db: Session = Depends(get_db),
+    ):
+        project = db.query(models.Project).filter(models.Project.id == project_id).first()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if viewer is not None:
+            _require_project_member(db, viewer, project_id)   # 絞りが on の時のみ効く
+        after = 0
+        if cursor:
+            try:
+                after = int(cursor)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="cursor が不正です")
+        want = (awaiting_reply == 1)
+        budget = None
+        att_status = None
+        if check_attachments == 1:
+            if _ac.enabled():
+                budget = _ac.Budget()
+            else:
+                att_status = "disabled"
+        now = now_jst_naive()
+        rows: List[dict] = []
+        scanned = 0
+        last_id = after
+        exhausted = False
+        while True:
+            need = _SCAN_BATCH if want else min(_SCAN_BATCH, limit - len(rows))
+            batch = _shot_task_rows(db, project_id, shot_id, shot_code, last_id, need)
+            if not batch:
+                exhausted = True
+                break
+            built = _build_rows(db, batch, viewer, project_id, now, budget)
+            for (t, _s), r in zip(batch, built):
+                last_id = t.id
+                scanned += 1
+                if want and r["awaiting_reply"] is not True:
+                    continue
+                rows.append(r)
+                if len(rows) >= limit:
+                    break
+            if len(rows) >= limit:
+                break
+            if len(batch) < need:
+                exhausted = True
+                break
+            if want and scanned >= _SCAN_LIMIT:
+                break
+        more = False
+        if not exhausted:
+            more = db.query(models.Task.id).join(models.Shot, models.Task.shot_id == models.Shot.id).filter(
+                models.Task.project_id == project_id, models.Shot.is_deleted == False, models.Task.id > last_id).first() is not None  # noqa: E712
+        out = {
+            "project_id": project_id, "project_client_ref": project.client_ref, "total_returned": len(rows),
+            "items": rows, "next_cursor": str(last_id) if more else None,
+            "ball_vocabulary": {k: cs.BALL_LABELS[k] for k in cs.BALLS},
+        }
+        if check_attachments == 1:
+            out["attachments_check_status"] = att_status if att_status else (budget.status if budget else "disabled")
+        return jsonable_encoder(out)
+
+
+_register_readonly()

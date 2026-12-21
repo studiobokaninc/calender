@@ -25,15 +25,16 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/consensus-records", tags=["consensus"])
 
-STATUSES = ("proposed", "conditional", "accepted", "declined", "withdrawn", "confirmed")
+STATUSES = ("proposed", "conditional", "accepted", "declined", "withdrawn", "confirmed", "done")   # cmd_823 R91: done=依頼が済んだ(confirmed とは別語)
 # 過程の許す動き(決め打ち: 報告に明記)。withdrawn は終端。accepted は後から取り下げのみ。declined は再打診(proposed)のみ。
 TRANSITIONS = {
     "proposed": {"conditional", "accepted", "declined", "withdrawn"},
     "conditional": {"conditional", "accepted", "declined", "withdrawn"},
-    "accepted": {"withdrawn", "confirmed"},   # cmd_817: 承諾の後は PM の一押しで確定、または取り下げ
-    "confirmed": {"withdrawn"},               # 確定の取り消しは取り下げ(task の担当は戻さぬ・別途手で)
+    "accepted": {"withdrawn", "confirmed", "done"},   # cmd_817: 承諾の後は PM の一押しで確定、または取り下げ
+    "confirmed": {"withdrawn", "done"},               # 確定の取り消しは取り下げ(task の担当は戻さぬ・別途手で)
     "declined": {"proposed"},
     "withdrawn": set(),
+    "done": set(),                            # cmd_823 R91: 済んだは終端(書けるのは依頼を受けた当人と PM 以上)
 }
 RESPONSE_STATUSES = {"conditional", "accepted", "declined"}
 # 打診の種別(cmd_817)。当面は assignment=担当の打診 のみ使う想定。語彙は固定せず、小文字の短い語なら拡張できる。
@@ -260,6 +261,8 @@ async def create_record(
         raise _unprocessable("subject(何の件)が必要です")
     if body.status not in STATUSES:
         raise _unprocessable(f"status は {list(STATUSES)} のいずれか")
+    if body.status == "done":
+        raise _unprocessable("done は作成時には指定できません(transition で accepted/confirmed から動かす)")
     cond = _clean(body.condition_text)
     if body.status == "conditional" and not cond:
         raise _unprocessable("status=conditional には condition_text(条件の文言)が必要です")
@@ -324,6 +327,13 @@ def _involved(rec, actor: _Actor) -> bool:
     return actor.trusted or actor.is_admin or actor.user_id in (rec.from_user_id, rec.to_user_id, rec.recorded_by)
 
 
+def _may_mark_done(db: Session, rec, actor: _Actor) -> bool:
+    u = db.query(models.User).filter(models.User.id == actor.user_id).first()
+    if u is None or not u.is_active:
+        return False
+    return u.role == "admin" or u.id == rec.to_user_id or _is_pm_or_above(db, u.id, rec.project_id)
+
+
 @router.post("/{record_id}/transition", response_model=ConsensusDetail)
 async def transition_record(
     record_id: int,
@@ -334,7 +344,11 @@ async def transition_record(
     rec = db.query(models.ConsensusRecord).filter(models.ConsensusRecord.id == record_id).first()
     if rec is None:
         raise HTTPException(status_code=404, detail="合意の記録が見つかりません")
-    if not _involved(rec, actor):
+    if body.status == "done":
+        # R91: 『済んだ』を書けるのは依頼を受けた当人(to_user)と、案件の PM・Lead 以上(admin 含む)のみ。名乗った人の役職で見る
+        if not _may_mark_done(db, rec, actor):
+            raise HTTPException(status_code=403, detail="done にできるのは依頼を受けた当人か、案件の PM・Lead 以上(管理者含む)のみです")
+    elif not _involved(rec, actor):
         raise HTTPException(status_code=403, detail="この記録を動かせるのは当事者・記録者・管理者のみです")
     _require_active_user(db, actor.user_id, "記録者", required=True)
     if body.status not in STATUSES:
@@ -656,7 +670,7 @@ async def patch_record(
     if not _involved(rec, actor):
         raise HTTPException(status_code=403, detail="この記録を直せるのは当事者・記録者・管理者のみです")
     _require_active_user(db, actor.user_id, "記録者", required=True)
-    if rec.status in ("withdrawn", "confirmed"):
+    if rec.status in ("withdrawn", "confirmed", "done"):
         raise HTTPException(status_code=409, detail=f"{rec.status} の記録は直せません")
     fields = getattr(body, "model_fields_set", None) or getattr(body, "__fields_set__", set())
     changes = []

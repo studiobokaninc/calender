@@ -98,9 +98,22 @@ def task_dm_since() -> Optional[datetime]:
         return datetime(9999, 12, 31)
 
 
-def task_dm_clause(viewer):
-    """DM の当事者のみ(admin でも当事者でなければ見えぬ)。1:1 は sender/recipient、3人以上は dm_thread_participants。"""
-    from sqlalchemy import select
+def task_dm_wide_view_enabled() -> bool:
+    """旗 TIMELINE_TASK_DM_WIDE_VIEW(既定 off)。on の時のみ admin と当該案件の PM 以上にも task DM の行が見える(TIMELINE_TASK_DM が on の時に限る)。"""
+    import os
+    return os.getenv("TIMELINE_TASK_DM_WIDE_VIEW", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def task_dm_clause(viewer, db=None, project_id=None):
+    """DM の閲覧の絞り。既定は当事者のみ(admin でも当事者でなければ見えぬ)。1:1 は sender/recipient、3人以上は dm_thread_participants。
+    旗 TIMELINE_TASK_DM_WIDE_VIEW が on で、見る人が admin または『この案件』の PM 以上なら絞らぬ(true・対象 task は呼び手が案件で限る)。他案件の PM は広げぬ。"""
+    from sqlalchemy import select, true
+    if db is not None and project_id is not None and task_dm_wide_view_enabled():
+        if getattr(viewer, "role", None) == "admin":
+            return true()
+        from .routers.consensus import _is_pm_or_above   # 既存の役職判定(score_user_roles・案件PM判定)に揃える
+        if _is_pm_or_above(db, viewer.id, project_id):
+            return true()
     D, P = models.DirectMessage, models.DmThreadParticipant
     return or_(D.sender_id == viewer.id, D.recipient_id == viewer.id,
                D.thread_id.in_(select(P.thread_id).where(P.user_id == viewer.id)))

@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import or_, and_, func, text
 from typing import List, Optional
 from .. import models, schemas, database, security, status_transitions, retake_lifecycle
+from .. import cut_status as _cut_status
 from ..crud import tasks as crud_tasks
 from ..crud.tasks import _resolve_dm_thread_id, _resolve_task_dm_thread_id, _recalc_shot_status, _enforce_status_transition
 from ..database import get_db
@@ -382,6 +383,7 @@ def create_retake(
         video_url=retake_in.video_url, thumbnail_url=retake_in.thumbnail_url,  # cmd_817 ⑦
         from_label=(retake_in.from_label or "").strip() or None,  # cmd_818 ③: 名義のみ(記録者 created_by は人のまま)
     )
+    _cut_status.auto_worker_ball(db_retake, actor_id, now, shot.project_id)   # cmd_823: 書込の旗が其の案件で on の時のみ球=作業側
     db.add(db_retake)
     db.flush()
 

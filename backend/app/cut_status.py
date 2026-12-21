@@ -23,6 +23,32 @@ BALL_UNKNOWN_LABEL = "不明"
 OPEN_STATUSES = ("open", "in_progress")
 
 
+def write_flag_on() -> bool:
+    import os
+    return os.getenv("CUT_STATUS_WRITE_ENABLED", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def write_enabled_for(project_id: Optional[int]) -> bool:
+    """書込の旗が『その案件で』on か。CUT_STATUS_WRITE_ENABLED が on、かつ CUT_STATUS_WRITE_PROJECT_IDS が空(=全案件)か
+    その案件 id を含む時のみ True。案件が解けぬ(None)時は、絞りが空の時のみ True。不正な値(数字以外)は無視せず安全側(その項は無効)。"""
+    import os
+    if not write_flag_on():
+        return False
+    raw = os.getenv("CUT_STATUS_WRITE_PROJECT_IDS", "").strip()
+    if not raw:
+        return True
+    if project_id is None:
+        return False
+    ids = {int(x) for x in re.split(r"[,\s;]+", raw) if x.strip().isdigit()}
+    return project_id in ids
+
+
+def auto_worker_ball(row, user_id: int, now: datetime, project_id: Optional[int]) -> None:
+    """先方FBの登録(リテイク/kind=fb の案件投稿の起票)時に球を作業側へ。書込の旗が其の案件で on の時のみ(off なら何もせぬ)。"""
+    if write_enabled_for(project_id):
+        row.ball, row.ball_by, row.ball_at = BALL_WORKER, user_id, now
+
+
 def ball_label(ball: Optional[str]) -> str:
     return BALL_LABELS.get(ball, BALL_UNKNOWN_LABEL) if ball else BALL_UNKNOWN_LABEL
 

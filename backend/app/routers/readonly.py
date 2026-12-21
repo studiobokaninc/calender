@@ -697,7 +697,7 @@ def get_project_timeline(
         _require_project_member(db, viewer, project_id)  # フラグ on の時のみ効く(既定 off=今の挙動)
         consensus_filter = _consensus._visible_clause(db, viewer)
         post_filter = _project_posts._visible_clause(db, viewer)  # cmd_818 ①: 案件の投稿も同じ絞り
-    dm_filter = project_timeline.task_dm_clause(viewer) if (viewer is not None and project_timeline.task_dm_enabled()) else None  # cmd_818 ④: 旗 off/識別なしは載せぬ
+    dm_filter = project_timeline.task_dm_clause(viewer, db, project_id) if (viewer is not None and project_timeline.task_dm_enabled()) else None  # cmd_818 ④: 旗 off/識別なしは載せぬ
     consensus_hidden = viewer is None and _consensus.parties_only_enabled()  # 識別の無い読み手には合意の行を出さぬ(裁定: 閲覧は当事者・記録者・PM以上)
     wanted = None
     if types:

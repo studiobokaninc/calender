@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import models, schemas, security
+from .. import cut_status as _cut_status
 from ..database import get_db
 from ..timezone import now_jst_naive
 from . import consensus as _c
@@ -224,6 +225,8 @@ async def create_post(
         attachments=_json.dumps(body.attachments, ensure_ascii=False) if body.attachments else None,
         received_at=received_at or (now if kind == KIND_FB else None), created_at=now, updated_at=now,
     )
+    if kind == KIND_FB:
+        _cut_status.auto_worker_ball(post, actor.user_id, now, body.project_id)   # cmd_823: 書込の旗が其の案件で on の時のみ球=作業側
     db.add(post)
     try:
         db.commit()

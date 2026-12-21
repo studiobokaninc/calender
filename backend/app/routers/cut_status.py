@@ -1,6 +1,8 @@
 """cmd_822: 球の所在(作業側/社内確認/先方)・『返答待ち』・次の版/前回出荷の版の口。
 
 - 書込 `/api/cut-status/ball`・`/api/cut-status/submissions`: 旗 CUT_STATUS_WRITE_ENABLED(既定 off=404=口の存在を出さぬ)。
+  CUT_STATUS_WRITE_PROJECT_IDS(空=旗 on で全案件・値=列挙の案件のみ・対象外の案件は 404)。
+  cmd_823 R90: 提出の記録は task の担当者も己が task に限り可(立てられる球は internal_review のみ・省略時も internal_review)。球の口 set_ball は PM 以上のまま。
   記録者は consensus と同じ解決(JWT、または CASPER_WRITE_TOKEN+X-Actor-User-Id)。許す人=admin か対象の案件の PM・Lead 以上
   (名乗った人の役職で見る・書込鍵だけでは通らぬ)。task.status 等へは連動せぬ(読む側で導くのみ)。
 - 読取 `GET /api/readonly/projects/{project_id}/cut-status`: 旗なし(追加のみ・新しい口)。認可と閲覧の絞りは timeline と同じ。
@@ -38,6 +40,17 @@ readonly_router = APIRouter(tags=["cut-status"])
 
 
 # ---- 書込の共通 -----------------------------------------------------------------------------------------------------
+
+def _project_gate(project_id: Optional[int]) -> None:
+    """CUT_STATUS_WRITE_PROJECT_IDS の絞り: 対象外の案件は旗 off と同じ 404(口の存在を出さぬ)。"""
+    if not cs.write_enabled_for(project_id):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+def _is_assignee(db: Session, actor: "_c._Actor", task) -> bool:
+    u = db.query(models.User).filter(models.User.id == actor.user_id).first()
+    return u is not None and bool(u.is_active) and task is not None and task.assigned_to == u.id
+
 
 def _may_write(db: Session, actor: "_c._Actor", project_id: Optional[int]) -> bool:
     """admin、または対象の案件の PM・Lead 以上(名乗った人の役職で見る)。案件が解けぬ(None)なら admin のみ。"""
@@ -116,6 +129,7 @@ async def set_ball(
         project_id = task.project_id if task else None
     else:
         raise _c._unprocessable("target は retake | post | delivery のいずれかです")
+    _project_gate(project_id)
     if not _may_write(db, actor, project_id):
         raise HTTPException(status_code=403, detail="球を書けるのは、案件の PM・Lead 以上か管理者のみです")
     if target == "retake" and row.status == "closed":
@@ -151,14 +165,20 @@ async def record_submission(
     task = db.query(models.Task).filter(models.Task.id == body.task_id).first()
     if task is None:
         raise HTTPException(status_code=404, detail="task が見つかりません")
-    if not _may_write(db, actor, task.project_id):
-        raise HTTPException(status_code=403, detail="提出を記録できるのは、案件の PM・Lead 以上か管理者のみです")
+    _project_gate(task.project_id)
+    pm_level = _may_write(db, actor, task.project_id)
+    if not pm_level and not _is_assignee(db, actor, task):   # R90: task の担当者は己が担当の task の提出の記録に限り書ける
+        raise HTTPException(status_code=403, detail="提出を記録できるのは、その task の担当者か、案件の PM・Lead 以上か管理者のみです")
     version = (body.version or "").strip()
     if not version or len(version) > 50:
         raise _c._unprocessable("version は 1〜50 字で指定してください")
     if _BAD_VERSION_RE.search(version) or ".." in version or version.lower().startswith("http"):
         raise _c._unprocessable("version に URL・パス区切り・制御文字は使えません")
     ball = _clean_ball(body.ball)
+    if ball is None:
+        ball = cs.BALL_INTERNAL      # amendment_3(i): 省いた時は社内確認の球を立てる
+    elif not pm_level and ball != cs.BALL_INTERNAL:
+        raise HTTPException(status_code=403, detail="担当者が提出の記録で立てられる球は internal_review のみです(先方・作業側は PM・Lead 以上)")
     memo = _c._clean(body.memo)
     if body.shipped_at is not None and body.shipped_at > now_jst_naive() + timedelta(days=1):
         raise _c._unprocessable("shipped_at は未来にできません(猶予 1 日)")
@@ -178,7 +198,7 @@ async def record_submission(
     d = models.Delivery(
         task_id=task.id, status="submitted", qc_status=None, memo=memo, created_by=actor.user_id, created_at=now,
         version=version, asset_id=body.asset_id, shipped_at=body.shipped_at,
-        ball=ball, ball_by=actor.user_id if ball else None, ball_at=now if ball else None,
+        ball=ball, ball_by=actor.user_id, ball_at=now,
     )
     db.add(d)
     db.commit()

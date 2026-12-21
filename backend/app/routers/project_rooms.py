@@ -24,7 +24,7 @@ router = APIRouter(prefix="/api/project-rooms", tags=["project-rooms"])
 readonly_router = APIRouter(prefix="/api/readonly", tags=["readonly"])
 
 # 語彙の拡張はここへ足すだけ(列は自由語・表は変えぬ)。mattermost/zulip は選定後に足す(決め打ち㉘・当面は other)。
-ROOM_KINDS = ("chatwork", "slack", "discord", "other")
+ROOM_KINDS = ("chatwork", "slack", "discord", "other", "mattermost")  # cmd_823 amendment_1: mattermost を足す(語彙のみ・基点/チーム名は裁定待ちで未対応)
 MAX_ROOMS_PER_PROJECT = 50
 
 _FORBIDDEN_SUBSTR = ("://", "http", "xox", "xapp-", "hooks.slack.com", "webhook", "token", "secret")
@@ -34,6 +34,8 @@ _RE = {
     "slack": re.compile(r"^[CGD][A-Z0-9]{8,14}$"),
     "discord": re.compile(r"^[0-9]{17,20}$"),
     "other": re.compile(r"^[A-Za-z0-9._\-]{1,128}$"),
+    # Mattermost のチャンネル id は英小文字と数字の26字が基本だが断定できぬため、other と同じ許しに倒す(弾き過ぎぬ)。URL 様の語・不正文字は共通の検めで弾く
+    "mattermost": re.compile(r"^[A-Za-z0-9._\-]{1,128}$"),
 }
 
 
@@ -71,7 +73,7 @@ def _check_display_name(v: Optional[str]) -> Optional[str]:
 
 class ProjectRoomCreate(BaseModel):
     project_id: int
-    room_kind: str = Field(..., max_length=20, description="chatwork|slack|discord|other")
+    room_kind: str = Field(..., max_length=20, description="chatwork|slack|discord|other|mattermost")
     room_id: str = Field(..., max_length=128, description="部屋/チャンネルの id のみ(URL・トークンは不可)")
     display_name: Optional[str] = Field(None, max_length=100, description="表示名(任意)。社外の氏名は書かない")
 

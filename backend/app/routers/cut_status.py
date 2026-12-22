@@ -296,6 +296,112 @@ def _latest_delivery_ball(deliveries: list) -> dict:
     return {**cs.ball_fields(d), "delivery_id": d.id}
 
 
+# ---- cmd_826: group=shot(1 カット 1 行)--------------------------------------------------------------------------------
+_SCAN_LIMIT_SHOTS = 1000   # awaiting_reply=1 の時に 1 リクエストで走査するカット数の上限(超えたら cursor で続き)
+_SHOT_CURSOR_RE = re.compile(r"^s(\d+)$")
+
+
+def _shot_page(db: Session, project_id: int, shot_id: Optional[int], shot_code: Optional[str], after_sid: int, n: int):
+    """task を 1 本以上持つ(=既存の inner join と同じ)・削除されておらぬ shot を shot.id 昇順で n 件。"""
+    has_task = db.query(models.Task.id).filter(models.Task.shot_id == models.Shot.id, models.Task.project_id == project_id).exists()
+    q = db.query(models.Shot).filter(models.Shot.project_id == project_id, models.Shot.is_deleted == False,  # noqa: E712
+                                     models.Shot.id > after_sid, has_task)
+    if shot_id is not None:
+        q = q.filter(models.Shot.id == shot_id)
+    if shot_code:
+        q = q.filter(models.Shot.shot_code == shot_code)
+    return q.order_by(models.Shot.id.asc()).limit(n).all()
+
+
+def _roll_shots(db: Session, shots, project_id: int, viewer, now: datetime, budget) -> List[dict]:
+    """shots(Shot 行)をカット行へ。task は 200 本ずつ既存 _build_rows へ(SQLite の変数上限を避ける)。"""
+    shot_by_id = {s.id: s for s in shots}
+    tasks = (db.query(models.Task).filter(models.Task.project_id == project_id, models.Task.shot_id.in_(list(shot_by_id)))
+             .order_by(models.Task.id.asc()).all())
+    rows_by_task: Dict[int, dict] = {}
+    deliveries: Dict[int, list] = {}
+    for i in range(0, len(tasks), _SCAN_BATCH):
+        chunk = tasks[i:i + _SCAN_BATCH]
+        for r in _build_rows(db, [(t, shot_by_id[t.shot_id]) for t in chunk], viewer, project_id, now, budget):
+            rows_by_task[r["task_id"]] = r
+        for d in db.query(models.Delivery).filter(models.Delivery.task_id.in_([t.id for t in chunk])).all():
+            deliveries.setdefault(d.task_id, []).append(d)
+    # 名前で書かれた dependsOn の解決(同案件内の完全一致が 1 本だけの時のみ)
+    need = {n for t in tasks for n in cs.dep_name_candidates(t.dependsOn)}
+    name_index: Dict[str, List[int]] = {}
+    if need:
+        for tid, nm in db.query(models.Task.id, models.Task.name).filter(models.Task.project_id == project_id).all():
+            if nm is not None and nm.strip() in need:
+                name_index.setdefault(nm.strip(), []).append(tid)
+    by_shot: Dict[int, list] = {}
+    for t in tasks:
+        by_shot.setdefault(t.shot_id, []).append(t)
+    out = []
+    for s in shots:
+        ts = by_shot.get(s.id, [])
+        out.append(cs.cut_rollup(
+            {"id": s.id, "shot_code": s.shot_code, "seq_code": s.seq_code},
+            [{"id": t.id, "dependsOn": t.dependsOn} for t in ts],
+            [rows_by_task[t.id] for t in ts], deliveries, name_index))
+    return out
+
+
+def _cut_rollup_response(db: Session, project, viewer, shot_id, shot_code, awaiting_reply, check_attachments, limit, cursor):
+    project_id = project.id
+    after = 0
+    if cursor:
+        m = _SHOT_CURSOR_RE.match(cursor)
+        if not m:
+            raise HTTPException(status_code=400, detail="cursor が不正です")
+        after = int(m.group(1))
+    want = (awaiting_reply == 1)
+    budget = None
+    att_status = None
+    if check_attachments == 1:
+        if _ac.enabled():
+            budget = _ac.Budget()
+        else:
+            att_status = "disabled"
+    now = now_jst_naive()
+    items: List[dict] = []
+    scanned = 0
+    last_id = after
+    exhausted = False
+    while True:
+        need = _SCAN_BATCH if want else min(_SCAN_BATCH, limit - len(items))
+        shots = _shot_page(db, project_id, shot_id, shot_code, last_id, need)
+        if not shots:
+            exhausted = True
+            break
+        built = _roll_shots(db, shots, project_id, viewer, now, budget)
+        for s, cut in zip(shots, built):
+            last_id = s.id
+            scanned += 1
+            if want and cut["awaiting_reply"] is not True:
+                continue
+            items.append(cut)
+            if len(items) >= limit:
+                break
+        if len(items) >= limit:
+            break
+        if len(shots) < need:
+            exhausted = True
+            break
+        if want and scanned >= _SCAN_LIMIT_SHOTS:
+            break
+    more = False
+    if not exhausted:
+        more = bool(_shot_page(db, project_id, shot_id, shot_code, last_id, 1))
+    out = {
+        "project_id": project_id, "project_client_ref": project.client_ref, "group": "shot", "total_returned": len(items),
+        "items": items, "next_cursor": f"s{last_id}" if more else None,
+        "ball_vocabulary": {k: cs.BALL_LABELS[k] for k in cs.BALLS},
+    }
+    if check_attachments == 1:
+        out["attachments_check_status"] = att_status if att_status else (budget.status if budget else "disabled")
+    return jsonable_encoder(out)
+
+
 def _register_readonly():
     @readonly_router.get("/api/readonly/projects/{project_id}/cut-status")
     def get_project_cut_status(
@@ -306,6 +412,7 @@ def _register_readonly():
         check_attachments: int = Query(default=0, ge=0, le=1, description="1=開いているカードの添付の在否の件数を足す(旗 ATTACHMENT_FS_CHECK_ENABLED が on の時のみ)"),
         limit: int = Query(default=100, ge=1, le=200),
         cursor: Optional[str] = Query(default=None, description="続きから。直前の応答の next_cursor をそのまま指定"),
+        group: Optional[str] = Query(default=None, pattern="^shot$", description="shot=1 カット 1 行の集約(cmd_826)。省けば従来の 1 task 1 行"),
         viewer: Optional[models.User] = Depends(_timeline_viewer),
         db: Session = Depends(get_db),
     ):
@@ -314,6 +421,8 @@ def _register_readonly():
             raise HTTPException(status_code=404, detail="Project not found")
         if viewer is not None:
             _require_project_member(db, viewer, project_id)   # 絞りが on の時のみ効く
+        if group == "shot":
+            return _cut_rollup_response(db, project, viewer, shot_id, shot_code, awaiting_reply, check_attachments, limit, cursor)
         after = 0
         if cursor:
             try:

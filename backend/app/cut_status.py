@@ -43,6 +43,15 @@ def write_enabled_for(project_id: Optional[int]) -> bool:
     return project_id in ids
 
 
+def any_retake_ends_wait_on(project_id: Optional[int]) -> bool:
+    """cmd_828(R95 の暫定): 旗 CUT_STATUS_ANY_RETAKE_ENDS_WAIT(既定 off)が on、かつ書込の旗がその案件で on の時のみ True。
+    対象外の案件・書込旗が off の案件・案件が解けぬ時(絞り有り)は常に False=従来の判定のまま。"""
+    import os
+    if os.getenv("CUT_STATUS_ANY_RETAKE_ENDS_WAIT", "").strip().lower() not in ("1", "true", "on", "yes"):
+        return False
+    return write_enabled_for(project_id)
+
+
 def auto_worker_ball(row, user_id: int, now: datetime, project_id: Optional[int]) -> None:
     """先方FBの登録(リテイク/kind=fb の案件投稿の起票)時に球を作業側へ。書込の旗が其の案件で on の時のみ(off なら何もせぬ)。"""
     if write_enabled_for(project_id):
@@ -89,10 +98,14 @@ def _days_between(a: Optional[datetime], b: datetime) -> Optional[int]:
 
 
 def derive_awaiting(deliveries: List, open_cards: List[dict], client_fb_times: List[Optional[datetime]],
-                    reply_status_times: List[datetime], now: Optional[datetime] = None) -> dict:
+                    reply_status_times: List[datetime], now: Optional[datetime] = None,
+                    retake_times: Optional[List[Optional[datetime]]] = None, any_retake_ends_wait: bool = False) -> dict:
     """task 1 本ぶんの『返答待ち』。
     deliveries: その task の Delivery(新しい順でなくてよい)。open_cards: [{kind:'retake'|'post', id, ball}](開いている札)。
     client_fb_times: その task の先方FBの届いた時刻(COALESCE(received_at, created_at))。reply_status_times: client_ap/completed になった時刻。
+    retake_times/any_retake_ends_wait(cmd_828・既定 off): 旗 on の時のみ、その task へ起票された全リテイク(source 不問)の起票時刻 retake_times が
+    最新提出の球=先方の基準時刻 ref より後なら返答済み(basis=reply_seen:any_retake_after_client)。提出より前(<=ref)のリテイクは数えぬ。
+    別 task のリテイクは数えぬ(呼び出し側がその task のものだけ渡す)。off の時は retake_times を見ぬ=従来と同一。
     返す: {awaiting_reply: True|False|None, since, days_waiting, reply_seen, basis:[…]}。"""
     now = now or now_jst_naive()
     basis: List[str] = []
@@ -116,6 +129,8 @@ def derive_awaiting(deliveries: List, open_cards: List[dict], client_fb_times: L
                     seen_by = "client_fb"
                 elif any(t > ref for t in reply_status_times):
                     seen_by = "task_status"
+                elif any_retake_ends_wait and any(t is not None and t > ref for t in (retake_times or [])):
+                    seen_by = "any_retake_after_client"
             if seen_by:
                 reply_seen = True
                 states.append(False)

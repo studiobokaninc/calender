@@ -1,13 +1,17 @@
 import logging
 from typing import List, Optional
 
+from pydantic import BaseModel, Field
+
 from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from .. import crud, models, schemas, security, status_transitions
 from ..crud import tasks as crud_tasks
 from ..database import get_db
 from ..services.audit_service import record_event
+from .consensus import get_consensus_actor
 
 
 def _raise_transition_error(exc: status_transitions.TransitionError, db: Optional[Session] = None, route: str = "tasks_api"):
@@ -225,6 +229,93 @@ async def bulk_update_tasks_endpoint(
         background_tasks.add_task(auto_sync_task_bg, tid)
         
     return {"updated": updated, "message": f"{updated}件のタスクを更新しました"}
+
+
+class DependsOnPair(BaseModel):
+    task_id: int
+    depends_on_id: int
+
+
+class DependsOnBulkRequest(BaseModel):
+    pairs: List[DependsOnPair]
+    allow_cross_shot: bool = False
+
+
+@router.post("/depends-on/bulk")
+async def depends_on_bulk_endpoint(
+    body: DependsOnBulkRequest,
+    dry_run: bool = Query(False, description="1=書かずに組ごとの結果だけ返す"),
+    db: Session = Depends(get_db),
+    actor=Depends(get_consensus_actor),
+):
+    """cmd_827 R104: dependsOn だけを書く一括登録口(他の欄には触れぬ・足すのみ・全か無か・冪等)。
+    書けるのは admin か、対象 task の案件の PM・Lead 以上。dry_run=1 は書かずに結果だけ(権限は同じく検める)。"""
+    from .. import task_depends_on as tdo
+    from . import cut_status as _cs
+    if not body.pairs:
+        raise HTTPException(status_code=422, detail="pairs が空です")
+    if len(body.pairs) > tdo.MAX_PAIRS:
+        raise HTTPException(status_code=422, detail=f"pairs は {tdo.MAX_PAIRS} 組までです(分けて送ってください)")
+    pairs = [(p.task_id, p.depends_on_id) for p in body.pairs]
+    # 権限: 書かれる側(task_id)の案件ごとに admin か PM・Lead 以上。1 つでも足りねば全体を 403(存在せぬ id は結果側で報告)
+    pids = {r[0] for r in db.query(models.Task.project_id).filter(models.Task.id.in_({t for t, _ in pairs})).all()}
+    for pid in pids:
+        if not _cs._may_write(db, actor, pid):
+            raise HTTPException(status_code=403, detail="dependsOn を書けるのは、案件の PM・Lead 以上か管理者のみです")
+    results, graph = tdo.evaluate(db, pairs, allow_cross_shot=body.allow_cross_shot)
+    rejected = [r for r in results if r["result"] == "rejected"]
+    summary = {"ok": sum(r["result"] == "ok" for r in results), "already": sum(r["result"] == "already" for r in results),
+               "rejected": len(rejected)}
+    out = {"dry_run": dry_run, "all_ok": not rejected, "written": False, "summary": summary, "results": results}
+    if dry_run:
+        return out
+    if rejected:      # 全か無か: 何も書かぬ
+        return JSONResponse(status_code=422, content={"detail": "拒む組があるため何も書いていません", **out})
+    if graph.overlay:
+        tdo.apply_writes(graph)
+        db.commit()
+        out["written"] = True
+        record_event(db, "task.depends_on_bulk", actor_uid=actor.user_id, target_type="task", target_id=None,
+                     detail={"tasks": len(graph.overlay), "edges": summary["ok"]})
+    return out
+
+
+@router.post("/depends-on/bulk-remove")
+async def depends_on_bulk_remove_endpoint(
+    body: DependsOnBulkRequest,
+    dry_run: bool = Query(False, description="1=書かずに組ごとの結果だけ返す"),
+    db: Session = Depends(get_db),
+    actor=Depends(get_consensus_actor),
+):
+    """cmd_829: dependsOn から依存を外す一括口(追加の /depends-on/bulk と別経路・同じ pairs の形=『task_id は depends_on_id に依存する』辺を外す)。
+    他の欄・他の依存・並びは不変。外す辺が無い組は already_absent(書かぬ・冪等)。全か無か・dry_run・権限は追加と同じ(admin か案件の PM・Lead 以上)。"""
+    from .. import task_depends_on as tdo
+    from . import cut_status as _cs
+    if not body.pairs:
+        raise HTTPException(status_code=422, detail="pairs が空です")
+    if len(body.pairs) > tdo.MAX_PAIRS:
+        raise HTTPException(status_code=422, detail=f"pairs は {tdo.MAX_PAIRS} 組までです(分けて送ってください)")
+    pairs = [(p.task_id, p.depends_on_id) for p in body.pairs]
+    pids = {r[0] for r in db.query(models.Task.project_id).filter(models.Task.id.in_({t for t, _ in pairs})).all()}
+    for pid in pids:
+        if not _cs._may_write(db, actor, pid):
+            raise HTTPException(status_code=403, detail="dependsOn を書けるのは、案件の PM・Lead 以上か管理者のみです")
+    results, removals, graph = tdo.evaluate_remove(db, pairs)
+    rejected = [r for r in results if r["result"] == "rejected"]
+    summary = {"removed": sum(r["result"] == "removed" for r in results),
+               "already_absent": sum(r["result"] == "already_absent" for r in results), "rejected": len(rejected)}
+    out = {"dry_run": dry_run, "all_ok": not rejected, "written": False, "summary": summary, "results": results}
+    if dry_run:
+        return out
+    if rejected:      # 全か無か: 何も書かぬ
+        return JSONResponse(status_code=422, content={"detail": "拒む組があるため何も書いていません", **out})
+    if removals:
+        tdo.apply_removals(graph, removals)
+        db.commit()
+        out["written"] = True
+        record_event(db, "task.depends_on_remove", actor_uid=actor.user_id, target_type="task", target_id=None,
+                     detail={"tasks": len(removals), "edges": summary["removed"]})
+    return out
 
 
 @router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT)

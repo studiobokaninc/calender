@@ -259,6 +259,7 @@ def _build_rows(db: Session, pairs, viewer, project_id: int, now: datetime, budg
     assets: Dict[tuple, list] = {}
     for a in db.query(models.Asset).filter(models.Asset.task_id.in_(task_ids)).all():
         assets.setdefault((a.shot_id, a.task_id), []).append(a)
+    any_rt_flag = cs.any_retake_ends_wait_on(project_id)   # cmd_828: 旗 off / 絞り外 / 書込旗 off は False=従来どおり
     out = []
     for t, s in pairs:
         raw_status = t.status.value if hasattr(t.status, "value") else t.status
@@ -268,7 +269,8 @@ def _build_rows(db: Session, pairs, viewer, project_id: int, now: datetime, budg
         cards = ([{"kind": "retake", "id": r.id, "ball": r.ball} for r in open_r]
                  + [{"kind": "post", "id": p.id, "ball": p.ball} for p in open_p])
         fb_times = [(r.received_at or r.created_at) for r in rts if r.source == "client_fb"]
-        aw = cs.derive_awaiting(deliveries.get(t.id, []), cards, fb_times, status_times.get(t.id, []), now)
+        aw = cs.derive_awaiting(deliveries.get(t.id, []), cards, fb_times, status_times.get(t.id, []), now,
+                                retake_times=[r.created_at for r in rts], any_retake_ends_wait=any_rt_flag)
         row = {
             "shot_id": s.id, "shot_code": s.shot_code, "seq_code": s.seq_code,
             "task_id": t.id, "task_name": t.name, "task_type": t.type, "task_status": raw_status,

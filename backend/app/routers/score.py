@@ -234,6 +234,11 @@ def _normalize_asset_version(v) -> str:
     return m.group(1) if m else s
 
 
+def _client_fb_actor_check_enabled() -> bool:
+    """cmd_824 R94: 先方FB登録を名乗られた本人の権で検める。環境変数 CLIENT_FB_ACTOR_CHECK=1 で有効・既定 off(今のまま)。"""
+    return os.getenv("CLIENT_FB_ACTOR_CHECK", "").strip().lower() in ("1", "true", "on", "yes")
+
+
 def _unprocessable(detail: str):
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
 
@@ -245,15 +250,29 @@ def create_retake(
     db: Session = Depends(get_db),
     actor_id: int = Depends(get_actor_user_id),
     current_user: models.User = Depends(get_current_user),
+    x_actor_user_id: Optional[int] = Header(None),
 ):
     source = retake_in.source or "internal_qc"
 
     # R19/R13: 先方FB登録口は admin または「先方FB登録役」の権(users.can_register_client_fb)を持つ者のみ。
     # 名乗り(ヘッダ)は使わず認証した本人の id に固定する。Score 道(internal_qc)には掛けぬ。
     if source == "client_fb":
-        if current_user.role != "admin" and not current_user.can_register_client_fb:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="先方FBの登録は先方FB登録役(権を付与された利用者または管理者)のみ可能です")
-        actor_id = current_user.id
+        if _client_fb_actor_check_enabled():
+            # cmd_824 R94(旗 CLIENT_FB_ACTOR_CHECK on の時のみ): 資格の主でなく名乗られた本人の権で検め、起票者を其の本人とする。
+            # 名乗り=X-Actor-User-Id(admin のみ有効・get_actor_user_id が解決済)。admin が名乗り無しで呼べば本人不明ゆえ 403。
+            # 非 admin 本人(自分の JWT・CLI バイパスで current_user が既に名乗った本人)は其の本人で検める。
+            if current_user.role == "admin" and not x_actor_user_id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="先方FBの登録は登録する本人の名乗り(X-Actor-User-Id)が必要です")
+            named = db.query(models.User).filter(models.User.id == actor_id).first()
+            if named is None or not named.is_active:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="先方FBの登録は先方FB登録役(権を付与された利用者または管理者)のみ可能です")
+            if named.role != "admin" and not named.can_register_client_fb:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="先方FBの登録は先方FB登録役(権を付与された利用者または管理者)のみ可能です")
+            # actor_id は get_actor_user_id が返した名乗られた本人のまま(起票者=本人)
+        else:
+            if current_user.role != "admin" and not current_user.can_register_client_fb:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="先方FBの登録は先方FB登録役(権を付与された利用者または管理者)のみ可能です")
+            actor_id = current_user.id
 
     # R13: 名乗った id が実在・有効でなければ 422+理由(Step A はリテイク受け口に限る)
     actor_user = db.query(models.User).filter(models.User.id == actor_id).first()

@@ -1015,6 +1015,14 @@ def _shot_from_task_enabled() -> bool:
     return os.getenv("RETAKE_SHOT_FROM_TASK", "").strip().lower() not in ("0", "false", "off", "no")
 
 
+_log = logging.getLogger(__name__)
+
+
+def _alias_dual_lenient() -> bool:
+    """cmd_825 amendment_1: 旧名と正名の併送を許す旗。既定 off(従前どおり 422)。RETAKE_ALIAS_DUAL_LENIENT=1/true/on/yes で on。"""
+    return os.getenv("RETAKE_ALIAS_DUAL_LENIENT", "").strip().lower() in ("1", "true", "on", "yes")
+
+
 class RetakeBase(BaseModel):
     shot_id: int
     overall_comment: Optional[str] = None
@@ -1103,12 +1111,24 @@ class RetakeCreate(RetakeBase):
                 data.pop(alias)
                 continue
             if data.get(canon) is not None:
+                if _alias_dual_lenient():
+                    # cmd_825 amendment_1: 旧名+正名の併送(Score 従来方式)。正名を採り旧名を捨てる。値が違えば警告を残す
+                    if data.get(alias) != data.get(canon):
+                        _log.warning("retake: 旧名 '%s' と正名 '%s' が違う値で併送されました。正名を採り旧名を捨てます", alias, canon)
+                    data.pop(alias)
+                    used.append(alias)
+                    continue
                 raise ValueError(f"'{alias}' と '{canon}' が同時に送られました。正名 '{canon}' のみを送ってください")
             if alias in ("comments", "markers") and "comments" in data and "markers" in data \
-                    and data.get("comments") is not None and data.get("markers") is not None:
+                    and data.get("comments") is not None and data.get("markers") is not None \
+                    and not _alias_dual_lenient():
                 raise ValueError("'comments' と 'markers' が同時に送られました。正名 'timecodes' のみを送ってください")
             data[canon] = data.pop(alias)
             used.append(alias)
+        # cmd_825: 整数で届いた client_request_id(retake_id 別名経由を含む)は文字列へ読み替えて受ける。bool は読み替えず 422
+        _crid = data.get("client_request_id")
+        if isinstance(_crid, int) and not isinstance(_crid, bool):
+            data["client_request_id"] = str(_crid)
         # ref_*_count は送らず無視。ref_*(count 以外)は attachments(参照の配列)へ
         ref_keys = [k for k in list(data.keys()) if isinstance(k, str) and k.startswith("ref_")]
         refs: List[str] = []

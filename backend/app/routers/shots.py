@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from typing import List, Optional
@@ -6,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas, security
 from ..database import get_db
+from ..timezone import now_jst_naive
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/shots", tags=["Shots"])
@@ -82,16 +84,60 @@ def create_shot(
     db.refresh(new_shot)
     return new_shot
 
+def _sync_task_codes(db: Session, shot: models.Shot, old_seq: str, old_code: str, actor_uid: Optional[int]):
+    """cmd_831 引受1: カットの seq_code・shot_code が変わった時、紐づく task(shot_id 一致)の seqID・shotID のうち
+    旧い値と同じ物だけを欄ごとに新しい値へ揃える。旧い値と違う物は触らぬ。
+    commit はせぬ(呼び出し側のカット更新と同じトランザクション)。変わらなければ None。
+    """
+    changes = [(field, old, new) for field, old, new in (
+        ("seqID", old_seq, shot.seq_code), ("shotID", old_code, shot.shot_code)) if old != new]
+    if not changes:
+        return None
+    updated = {field: 0 for field, _, _ in changes}
+    kept = {field: 0 for field, _, _ in changes}
+    updated_ids, kept_ids = [], []
+    now = now_jst_naive()
+    for task in db.query(models.Task).filter(models.Task.shot_id == shot.id).all():
+        hit = miss = False
+        for field, old, new in changes:
+            if getattr(task, field) == old:
+                setattr(task, field, new)
+                updated[field] += 1
+                hit = True
+            else:
+                kept[field] += 1
+                miss = True
+        if hit:
+            task.updated_at = now
+            updated_ids.append(task.id)
+        if miss:
+            kept_ids.append(task.id)
+    result = {
+        "old": {field: old for field, old, _ in changes},
+        "new": {field: new for field, _, new in changes},
+        "updated": updated,
+        "kept": kept,
+        "updated_task_ids": updated_ids,
+        "kept_task_ids": kept_ids,
+    }
+    db.add(models.AuditLog(
+        actor_uid=actor_uid, action="shot.task_codes_synced", target_type="shot", target_id=shot.id,
+        detail=json.dumps(result, ensure_ascii=False), level="info",
+    ))
+    return result
+
 @router.patch("/{id}", response_model=schemas.ShotResponse)
 def update_shot(
     id: int,
     shot_in: schemas.ShotUpdate,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(security.get_current_user)
 ):
     shot = db.query(models.Shot).filter(models.Shot.id == id).first()
     if not shot:
         raise HTTPException(status_code=404, detail="Shot not found")
+    old_seq, old_code = shot.seq_code, shot.shot_code
 
     if shot_in.seq_code is not None:
         if not SEQ_CODE_REGEX.match(shot_in.seq_code):
@@ -158,8 +204,16 @@ def update_shot(
     if shot_in.note is not None:
         shot.note = shot_in.note
 
+    # 検査(形式・重複)を全て通った後にだけ task を揃える。
+    synced = _sync_task_codes(db, shot, old_seq, old_code, current_user.id)
+
     db.commit()
     db.refresh(shot)
+    if synced:
+        # 応答本文の形は変えず、件数はヘッダと監査記録(audit_logs)で返す。
+        for label, counts in (("Updated", synced["updated"]), ("Kept", synced["kept"])):
+            response.headers[f"X-Task-Codes-{label}"] = ", ".join(f"{k}={v}" for k, v in counts.items())
+        logger.info("shot %s task codes synced: updated=%s kept=%s", shot.id, synced["updated"], synced["kept"])
     return shot
 
 @router.delete("/{id}", status_code=status.HTTP_204_NO_CONTENT)

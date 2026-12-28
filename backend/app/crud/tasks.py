@@ -1,5 +1,6 @@
 import logging
 import json
+import os
 import re
 from typing import List, Optional, Any, Dict
 from sqlalchemy.orm import Session
@@ -695,13 +696,79 @@ def _notify_status_change(
     # wt/mk/wip への遷移は通知なし
 
 
+def _strict_shot_seq_enabled() -> bool:
+    """cmd_831: 環境変数 TASK_SHOT_STRICT_SEQ (既定 off)。on の時は場面未指定を sq01 と見做さず、
+    場面違いのカットへ番号だけで繋がない。呼び出しの度に読む。
+    """
+    return os.getenv("TASK_SHOT_STRICT_SEQ", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _specified_seq(seq_code: Optional[str]) -> Optional[str]:
+    """場面の指定値。空・空白のみ・SEQ_PM(カット無しタスクの仮置き)は指定無し(None)。"""
+    seq = str(seq_code or "").strip()
+    return None if not seq or seq == "SEQ_PM" else seq
+
+
+def _resolve_shot_id_strict(db: Session, project_id: int, shot_id: Optional[int], shot_code: str, seq_code: Optional[str]) -> Optional[int]:
+    """cmd_831 (TASK_SHOT_STRICT_SEQ=on):
+    指定無し: 同 project の同番号カット(削除済を除く)が 1 つならそれ、0 か複数なら None(作らない)。
+    指定有り: その場面のカットにだけ繋ぎ、無ければその場面で新規作成する。
+    """
+    seq = _specified_seq(seq_code)
+
+    if shot_id is not None:
+        existing = db.query(models.Shot).filter(models.Shot.id == shot_id).first()
+        if (existing and existing.project_id == project_id and existing.shot_code == shot_code
+                and (seq is None or existing.seq_code == seq)):
+            return shot_id
+
+    query = db.query(models.Shot).filter(
+        models.Shot.project_id == project_id,
+        models.Shot.shot_code == shot_code,
+    )
+    if seq is None:
+        matches = query.filter(models.Shot.is_deleted.is_(False)).limit(2).all()
+        return matches[0].id if len(matches) == 1 else None
+
+    existing_shot = query.filter(models.Shot.seq_code == seq).first()
+    if existing_shot:
+        return existing_shot.id
+    return _create_shot_for_task(db, project_id, seq, shot_code)
+
+
+def _create_shot_for_task(db: Session, project_id: int, seq_code: str, shot_code: str) -> int:
+    new_shot = models.Shot(
+        project_id=project_id,
+        seq_code=seq_code,
+        shot_code=shot_code,
+        display_order=0,
+        status="planning"
+    )
+    db.add(new_shot)
+    db.commit()
+    db.refresh(new_shot)
+    return new_shot.id
+
+
+def _fill_seq_from_shot(db: Session, db_task: models.Task) -> None:
+    """strict 時: 場面未指定のままカットに繋がった task へ、そのカットの場面を写す。"""
+    if not _strict_shot_seq_enabled() or db_task.shot_id is None or _specified_seq(db_task.seqID):
+        return
+    shot = db.query(models.Shot).filter(models.Shot.id == db_task.shot_id).first()
+    if shot:
+        db_task.seqID = shot.seq_code
+
+
 def _resolve_and_sync_shot_id(db: Session, project_id: Optional[int], shot_id: Optional[int], shot_id_str: Optional[str], seq_code: Optional[str] = None) -> Optional[int]:
     """shotID(文字列)とproject_idから、対応するShotレコードのid(数値)を解決する。
     無ければ自動的に新規Shotレコードを作成してそのidを返す。
     同じプロジェクトで同じshotIDなら、同じShot.idを再利用する。
+    TASK_SHOT_STRICT_SEQ=on の時は _resolve_shot_id_strict の規則に従う(上の説明は off の挙動)。
     """
     if not shot_id_str or not project_id:
         return None
+    if _strict_shot_seq_enabled():
+        return _resolve_shot_id_strict(db, project_id, shot_id, shot_id_str, seq_code)
     
     target_seq = seq_code or "sq01"
     shot_code = shot_id_str
@@ -729,17 +796,7 @@ def _resolve_and_sync_shot_id(db: Session, project_id: Optional[int], shot_id: O
         return existing_shot.id
         
     # なければ新規作成
-    new_shot = models.Shot(
-        project_id=project_id,
-        seq_code=target_seq,
-        shot_code=shot_code,
-        display_order=0,
-        status="planning"
-    )
-    db.add(new_shot)
-    db.commit()
-    db.refresh(new_shot)
-    return new_shot.id
+    return _create_shot_for_task(db, project_id, target_seq, shot_code)
 
 def create_task(db: Session, task: schemas.TaskCreate) -> models.Task:
     """新規タスクを作成"""
@@ -759,7 +816,10 @@ def create_task(db: Session, task: schemas.TaskCreate) -> models.Task:
     elif resolved_shot_id_str:
         resolved_shot_id = _resolve_and_sync_shot_id(db, task.project_id, resolved_shot_id, resolved_shot_id_str, seq_id_val)
 
-    if (seq_id_val is None or seq_id_val == "SEQ_PM") and resolved_shot_id is not None:
+    seq_unset = seq_id_val is None or seq_id_val == "SEQ_PM"
+    if _strict_shot_seq_enabled():
+        seq_unset = _specified_seq(seq_id_val) is None
+    if seq_unset and resolved_shot_id is not None:
         shot = db.query(models.Shot).filter(models.Shot.id == resolved_shot_id).first()
         if shot:
             seq_id_val = shot.seq_code
@@ -850,6 +910,7 @@ def update_task(
         db_task.status.value if hasattr(db_task.status, "value") else db_task.status
     )
     original_progress = db_task.progress
+    original_seq_id, original_shot_code = db_task.seqID, db_task.shotID
 
     # --- CON-3/CON-4/CON-5: 検証は全setattrより前・canonicalize後の値で行う ---
     transition_warning = None
@@ -951,9 +1012,24 @@ def update_task(
     # 2. shotID (文字列) が手動入力されている場合 (provided_shot_id_str が空文字・Noneでない)
     elif "shotID" in update_data and provided_shot_id_str:
         db_task.shotID = provided_shot_id_str
-        db_task.shot_id = _resolve_and_sync_shot_id(
-            db, db_task.project_id, db_task.shot_id, provided_shot_id_str, db_task.seqID
+        # cmd_831: strict 時、sq01 のまま残った task を同じ値で再保存しても、繋がっている同番号カットは
+        # 保つ(sq01 のカットを作って繋ぎ替えない)。
+        keep_link = (
+            _strict_shot_seq_enabled()
+            and original_seq_id == db_task.seqID == "sq01"
+            and original_shot_code == provided_shot_id_str
+            and db_task.shot_id is not None
+            and db.query(models.Shot.id).filter(
+                models.Shot.id == db_task.shot_id,
+                models.Shot.project_id == db_task.project_id,
+                models.Shot.shot_code == provided_shot_id_str,
+            ).first() is not None
         )
+        if not keep_link:
+            db_task.shot_id = _resolve_and_sync_shot_id(
+                db, db_task.project_id, db_task.shot_id, provided_shot_id_str, db_task.seqID
+            )
+            _fill_seq_from_shot(db, db_task)
     # 3. shot_id=None かつ shotID が未指定または空文字の場合 (ショット連携解除)
     elif "shot_id" in update_data and provided_shot_id is None:
         if "shotID" in update_data and not provided_shot_id_str:
@@ -973,8 +1049,29 @@ def update_task(
         if "seqID" not in update_data and "seq_id" not in update_data:
             db_task.seqID = "SEQ_PM"
     else:
+        # cmd_832: strict 時、seqID だけが送られ値が変わるなら、今の shotID と新しい場面で繋ぎ直す
+        # (規則は _resolve_shot_id_strict)。shot_id / shotID を送った更新は上の分岐が扱う。
+        if (
+            _strict_shot_seq_enabled()
+            and ("seqID" in update_data or "seq_id" in update_data)
+            and db_task.seqID != original_seq_id
+            and db_task.project_id
+        ):
+            shot_code = db_task.shotID
+            if not shot_code and db_task.shot_id is not None:
+                shot_code = db.query(models.Shot.shot_code).filter(models.Shot.id == db_task.shot_id).scalar()
+            if shot_code:
+                previous_shot_id = db_task.shot_id
+                db_task.shotID = shot_code
+                db_task.shot_id = _resolve_and_sync_shot_id(
+                    db, db_task.project_id, previous_shot_id, shot_code, db_task.seqID
+                )
+                _fill_seq_from_shot(db, db_task)
+                if previous_shot_id is not None and previous_shot_id != db_task.shot_id:
+                    db.flush()
+                    _recalc_shot_status(db, previous_shot_id)
         # Fallback sync if needed
-        if db_task.shot_id is not None:
+        elif db_task.shot_id is not None:
             shot = db.query(models.Shot).filter(models.Shot.id == db_task.shot_id).first()
             if shot:
                 db_task.shotID = shot.shot_code
@@ -982,6 +1079,7 @@ def update_task(
             db_task.shot_id = _resolve_and_sync_shot_id(
                 db, db_task.project_id, db_task.shot_id, db_task.shotID, db_task.seqID
             )
+            _fill_seq_from_shot(db, db_task)
 
     # 規則: 特定のSHOTに紐づかないタスク (shotID / shot_id が空) の場合、seqID が未指定または空なら "SEQ_PM" で補正する
     if not db_task.shotID and not db_task.shot_id:
